@@ -1,7 +1,4 @@
-"""Role helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `Role` model for guild roles."""
 
 from __future__ import annotations
 
@@ -20,23 +17,33 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class Role:
-    """Represents a guild role.
+    """A role in a guild.
+
+    You get these from `Guild.roles`, `GuildMember.roles` or `Guild.fetch_roles()`;
+    don't create them yourself. Roles compare equal and hash by ID, and sort by
+    hierarchy: by `position`, then older roles above newer ones, with `@everyone`
+    lowest. Comparing roles from different guilds raises `ValueError`.
+    `str(role)` returns the role name.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        name: Name to assign or resolve in this operation.
-        color: Packed RGB colour value.
-        hoist: Whether the role is displayed separately in member lists.
-        position: Position used by this operation.
-        permissions: Complete permission bit mask for the requested role operation.
-        managed: Managed used by this operation.
-        mentionable: Whether members may mention this role.
-        hoist_position: Separate display position of a hoisted role, or None.
-        unicode_emoji: The Unicode emoji shown beside the role name, or None.
-        guild_id: Guild identity retained from the payload or operation context.
-        created_at: When this role was created (derived from Snowflake).
-        mention: Return a string that mentions this role in a message.
-        is_default: Whether this is the @everyone role.
+        id: The role ID. The `@everyone` role has the same ID as its guild.
+        name: The role name (1 to 100 characters).
+        color: The role colour as an RGB integer (0 to 16777215). `0` means no
+            colour.
+        hoist: Whether the role's members show as their own group in the member
+            list.
+        position: The rank of the role in the hierarchy; a larger value ranks
+            higher. `@everyone` is always at position 0.
+        permissions: The permission bit mask the role grants, as an integer.
+        managed: Whether the role is managed by an integration. Fluxer's role
+            payload has no such field, so this is normally `False`.
+        mentionable: Whether members without the `MENTION_EVERYONE` permission
+            can mention the role.
+        hoist_position: The position of the role's group in the member list, or
+            `None` when the group follows `position`.
+        unicode_emoji: The Unicode emoji used as the role icon, or `None`.
+        guild_id: The ID of the guild the role belongs to, or `None` if it
+            wasn't known when the role was built.
     """
 
     id: int
@@ -64,15 +71,15 @@ class Role:
         http: HTTPClient | None = None,
         guild_id: int | None = None,
     ) -> Role:
-        """Create a Role from API data.
+        """Build a role from a Fluxer role payload.
 
         Args:
-            data: Role data from API
-            http: HTTP client for making requests
-            guild_id: Guild ID (may not be in data for some endpoints)
+            data: The role payload.
+            http: The HTTP client used for API calls on the role.
+            guild_id: The owning guild's ID, for payloads that don't include it.
 
         Returns:
-            A parsed Role instance.
+            The parsed role.
         """
         return cls(
             id=int(data["id"]),
@@ -92,28 +99,19 @@ class Role:
 
     @property
     def created_at(self) -> datetime:
-        """When this role was created (derived from Snowflake).
-
-        Returns:
-            The result of this operation.
-        """
+        """When the role was created, in UTC, derived from its ID."""
         return snowflake_to_datetime(self.id)
 
     @property
     def mention(self) -> str:
-        """Return a string that mentions this role in a message.
-
-        Returns:
-            The result of this operation.
-        """
+        """The string that mentions this role, such as ``<@&123>``."""
         return f"<@&{self.id}>"
 
     @property
     def is_default(self) -> bool:
-        """Whether this is the @everyone role.
+        """Whether this is the guild's `@everyone` role.
 
-        Returns:
-            Whether the documented condition holds for the current state.
+        `False` when `guild_id` is unknown.
         """
         return self.guild_id == self.id if self.guild_id else False
 
@@ -130,17 +128,31 @@ class Role:
     ) -> Role:
         """Edit this role.
 
+        You need the `MANAGE_ROLES` permission and must outrank the role. Only the
+        arguments you pass are changed. This object is not updated in place; use the
+        returned role.
+
         Args:
-            name: New name
-            permissions: New permissions bitfield
-            color: New color
-            hoist: Whether to display role separately
-            mentionable: Whether role can be mentioned
-            reason: Reason for audit log
-            hoist_position: Separate display position for a hoisted role; None clears it.
+            name: The new role name.
+            permissions: The new permission bit mask.
+            color: The new colour as an RGB integer.
+            hoist: Whether the role's members show as their own group.
+            mentionable: Whether members can mention the role.
+            hoist_position: The new member-list group position. Pass `None` to make
+                the group follow `position` again; omit it to leave it unchanged.
+            reason: The reason shown in the audit log.
 
         Returns:
-            Updated Role object
+            The updated role.
+
+        Raises:
+            RuntimeError: The role has no HTTP client or guild ID attached.
+            Forbidden: You lack the permission to edit this role.
+            NotFound: The role or guild no longer exists.
+            HTTPException: Editing the role failed.
+
+        Note:
+            On the `@everyone` role only the colour and permissions can change.
         """
         if not self._http or not self.guild_id:
             raise RuntimeError("Cannot edit role without HTTPClient and guild_id")
@@ -162,13 +174,19 @@ class Role:
         return _snapshot(Role.from_data, data, self._http, self.guild_id)
 
     async def delete(self, *, reason: str | None = None) -> None:
-        """Delete this role.
+        """Delete this role and remove it from every member who has it.
+
+        You need the `MANAGE_ROLES` permission and must outrank the role.
 
         Args:
-            reason: Reason for audit log
+            reason: The reason shown in the audit log.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The role has no HTTP client or guild ID attached.
+            Forbidden: You lack the permission to delete this role.
+            NotFound: The role or guild no longer exists.
+            HTTPException: Deleting the role failed, for example because it is the
+                `@everyone` role.
         """
         if not self._http or not self.guild_id:
             raise RuntimeError("Cannot delete role without HTTPClient and guild_id")
@@ -176,40 +194,22 @@ class Role:
         await self._http.delete_guild_role(self.guild_id, self.id, reason=reason)
 
     def __str__(self) -> str:
-        """Return the object's user-facing text representation.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return the role name."""
         return self.name
 
     def __eq__(self, other: object) -> bool:
-        """Compare this object with another value using its identity semantics.
-
-        Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Return whether `other` is a role with the same ID."""
         return isinstance(other, Role) and self.id == other.id
 
     def __hash__(self) -> int:
-        """Return the hash used for identity-based collection lookup.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return a hash of the role ID."""
         return hash(self.id)
 
     def __lt__(self, other: object) -> bool:
-        """Roles are ordered by position (higher position = higher in hierarchy).
+        """Return whether this role ranks below `other` in the hierarchy.
 
-        Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
+        Raises:
+            ValueError: The roles belong to different guilds.
         """
         if not isinstance(other, Role):
             return NotImplemented

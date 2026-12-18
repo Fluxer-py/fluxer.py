@@ -1,4 +1,4 @@
-"""discord.py-compatible gateway events, their arguments, and their raw variants."""
+"""Gateway events with the equivalent names and arguments, and their raw variants."""
 
 from datetime import datetime, timezone
 from typing import Any
@@ -105,7 +105,7 @@ def test_reaction_remove_clear_and_clear_emoji() -> None:
     assert cleared_message is message and [str(r.emoji) for r in old] == ["x"]
     assert message.reactions == []
 
-    # Uncached messages only produce raw events, like discord.py.
+    # Uncached messages only produce raw events, like the equivalent.
     uncached = reaction("3", message_id="999")
     assert [e for e, _ in parse(client, "MESSAGE_REACTION_REMOVE", uncached)] == [
         "on_raw_reaction_remove"
@@ -727,7 +727,7 @@ def test_thread_join_for_cached_and_created_threads() -> None:
     rejoined = parse(client, "THREAD_CREATE", thread_payload("20", member=me))
     assert len(named(rejoined, "on_thread_join")) == 1
 
-    # A thread the session creates is both created and joined, as in discord.py.
+    # A thread the session creates is both created and joined, like the equivalent.
     mine = {**me, "id": "21"}
     created = parse(
         client, "THREAD_CREATE", thread_payload("21", newly_created=True, member=mine)

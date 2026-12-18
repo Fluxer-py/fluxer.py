@@ -1,7 +1,4 @@
-"""Guild helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `Guild` model and its cache views, channel creation and moderation calls."""
 
 from __future__ import annotations
 
@@ -12,14 +9,17 @@ from ..asset import _GuildImages
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from .._collections import _EntitySequence
 
 from .channel import Channel
+from .forum import EmojiInput, ForumTag, _emoji_fields
 from .emoji import Emoji
 from .member import GuildMember
 from .role import Role
-from .thread import ThreadMember
+from .thread import ThreadArchiveDuration, ThreadMember
+from ..enums import ChannelType, ForumLayoutType, ForumOrderType
+from ..permissions import PermissionOverwrite
 from ..audit_logs import AuditLog
 from ..invite import Invite
 from ..sticker import Sticker
@@ -42,71 +42,121 @@ from ..fluxer_models import (
 )
 
 if TYPE_CHECKING:
+    from ..abc import Snowflake
     from ..state import ConnectionState
     from ..http import HTTPClient
     from .voice import VoiceState
 
 
+def _overwrite_payloads(
+    overwrites: Mapping[Any, PermissionOverwrite],
+) -> list[dict[str, Any]]:
+    """Turn a target-to-overwrite mapping into channel-create overwrite payloads."""
+    payloads = []
+    for target, overwrite in overwrites.items():
+        allow, deny = overwrite.pair()
+        payloads.append(
+            {
+                "id": str(target.id),
+                "type": 0 if isinstance(target, Role) else 1,
+                "allow": str(int(allow)),
+                "deny": str(int(deny)),
+            }
+        )
+    return payloads
+
+
 @dataclass(slots=True)
 class Guild(_GuildImages):
-    """Represents a Fluxer guild (server/community).
+    """A Fluxer guild (a server or community).
+
+    You get guilds from `Client.guilds`, `Client.get_guild()`,
+    `Client.fetch_guild()` and `Message.guild`; don't create them yourself.
+    The cached collections (`roles`, `channels`, `members`, `emojis`,
+    `stickers`, `threads`) are read-only views kept up to date by gateway
+    events; use the `get_*` methods for lookups by ID and the `fetch_*`
+    methods to ask the API. `str(guild)` returns the guild name.
+
+    Image fields hold hashes; the `icon`, `banner`, `splash` and
+    `embed_splash` properties (and their `*_url` forms) turn them into
+    [Asset][fluxer.Asset] objects.
 
     Attributes:
-        id: The ID of the guild.
-        name: The name of the guild (1-100 characters).
-        icon_hash: Guild icon hash.
-        owner_id: The ID of the guild owner.
-        member_count: Member count held by the main Gateway.
-        unavailable: Unavailable used by this operation.
-        unavailable_hidden: Whether an unavailable guild is hidden from the client.
-        joined_at: When the current account joined the guild (ISO 8601), from Ready or Guild Create.
-        roles: Guild roles.
-        channels: Guild channels the caller can view.
-        members: Members used by this operation.
-        member_cache_complete: Whether a tracked full roster reconciles with the guild's member count.
-        emojis: Guild emojis.
-        stickers: Guild stickers.
-        threads: Active threads the session can view; archived threads leave the cache.
-        banner_hash: Guild banner hash.
-        splash_hash: Invite splash hash.
-        embed_splash_hash: Embedded invite splash hash.
-        vanity_url_code: Custom invite code.
-        message_history_cutoff: Earliest message visible to a member without `READ_MESSAGE_HISTORY`.
-        content_warning_text: Guild content warning text (max 200 characters).
-        banner_width: Banner width in pixels.
-        banner_height: Banner height in pixels.
-        splash_width: Invite splash width in pixels.
-        splash_height: Invite splash height in pixels.
-        embed_splash_width: Embedded invite splash width in pixels.
-        embed_splash_height: Embedded invite splash height in pixels.
-        online_count: Online presence count held by the main Gateway.
-        approximate_member_count: Member count read from the main Gateway count cache.
-        approximate_presence_count: Online presence count read from the main Gateway count cache.
-        splash_card_alignment: Splash card alignment.
-        system_channel_flags: System channel flags.
-        afk_timeout: AFK timeout in seconds (60-3600).
-        verification_level: Verification level.
-        mfa_level: MFA level.
-        nsfw_level: NSFW level.
-        content_warning_level: Guild content warning level.
-        explicit_content_filter: Guild explicit content filter level.
-        default_message_notifications: Default message notification level.
-        disabled_operations: Disabled guild operations.
-        system_channel_id: Text channel that receives system messages.
-        rules_channel_id: The ID of the rules channel.
-        afk_channel_id: Voice channel that inactive members are moved to.
-        permissions: Caller permissions in the guild.
+        id: The guild ID.
+        name: The guild name (1 to 100 characters), or `None` for an
+            unavailable guild.
+        icon_hash: The guild icon hash, or `None` when there is no icon.
+        owner_id: The ID of the guild owner, or `None` if not included.
+        member_count: The number of members, as sent with the full guild
+            payload, or `None` if not included.
+        unavailable: Whether the guild is unavailable because of an outage.
+            An unavailable guild has only `id` filled in.
+        unavailable_hidden: Whether an unavailable guild is hidden from the
+            client.
+        joined_at: When the current account joined the guild, as an
+            ISO 8601 string, or `None` if not included or not a member.
+        roles: The cached roles, as a read-only sequence.
+        channels: The cached channels you can view, without threads, as a
+            read-only sequence.
+        members: The cached members, as a read-only sequence. Usually only
+            part of the guild; see `member_cache_complete`.
+        emojis: The cached custom emojis, as a read-only sequence.
+        stickers: The cached stickers, as a read-only sequence.
+        threads: The cached active threads you can view, as a read-only
+            sequence. Archived threads leave the cache.
+        banner_hash: The guild banner hash, or `None`. Also `None` when the
+            guild lacks the `BANNER` feature.
+        splash_hash: The invite splash hash, or `None`. Also `None` when the
+            guild lacks the `INVITE_SPLASH` feature.
+        embed_splash_hash: The embedded invite splash hash, or `None`.
+        vanity_url_code: The custom invite code, or `None` when none is set.
+        message_history_cutoff: The earliest message a member without
+            `READ_MESSAGE_HISTORY` can see, as an ISO 8601 string, or `None`
+            when such members can't see any earlier messages.
+        content_warning_text: The content warning text (at most 200
+            characters), or `None` for the default text.
+        banner_width: The banner width in pixels, or `None` without a banner.
+        banner_height: The banner height in pixels, or `None` without a
+            banner.
+        splash_width: The invite splash width in pixels, or `None`.
+        splash_height: The invite splash height in pixels, or `None`.
+        embed_splash_width: The embedded invite splash width in pixels, or
+            `None`.
+        embed_splash_height: The embedded invite splash height in pixels, or
+            `None`.
+        online_count: The number of online members, or `None` if not
+            included.
+        approximate_member_count: The approximate member count. Only filled
+            by the current-user guild list when counts are requested;
+            otherwise `None`.
+        approximate_presence_count: The approximate online member count.
+            Only filled like `approximate_member_count`; otherwise `None`.
+        splash_card_alignment: The splash card alignment, as a number.
+        system_channel_flags: The system channel flags, as an integer bit
+            mask.
+        afk_timeout: How long a member must be inactive in voice before
+            being moved to the AFK channel, in seconds (60 to 3600).
+        verification_level: The verification level, as a number.
+        mfa_level: The MFA level required for moderation actions, as a
+            number.
+        nsfw_level: The NSFW level, as a number.
+        content_warning_level: The content warning level, as a number.
+        explicit_content_filter: The explicit content filter level, as a
+            number.
+        default_message_notifications: The default message notification
+            level, as a number.
+        disabled_operations: The disabled guild operations, as an integer bit
+            mask.
+        system_channel_id: The ID of the text or announcement channel that
+            gets system messages, or `None`.
+        rules_channel_id: The ID of the rules channel, or `None`.
+        afk_channel_id: The ID of the voice channel inactive members are
+            moved to, or `None`.
+        permissions: Your permissions in the guild as an integer bit mask.
+            Only filled by the current-user guild list; otherwise `None`.
         nsfw: Whether the guild is marked as adult content.
-        features: Guild features.
-        created_at: Return the UTC creation time encoded in this object's snowflake.
-        icon_url: URL of the guild icon, or None.
-        icon: The guild icon asset, or None.
-        banner: The guild banner asset, or None.
-        splash: The invite splash asset, or None.
-        embed_splash: The embedded invite splash asset, or None.
-        banner_url: URL of the guild banner, or None.
-        splash_url: URL of the invite splash, or None.
-        embed_splash_url: URL of the embedded invite splash, or None.
+        features: The guild feature names, such as ``"VANITY_URL"``, in no
+            fixed order.
     """
 
     id: int
@@ -161,7 +211,7 @@ class Guild(_GuildImages):
     _http: HTTPClient | None = field(default=None, repr=False)
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Convert constructor collections to read-only views."""
+        """Wrap the cached collections in read-only views and block reassigning them."""
         if name in ("roles", "channels", "members", "emojis", "stickers", "threads"):
             if hasattr(self, name):
                 raise AttributeError(f"Guild.{name} is a read-only cache view")
@@ -194,89 +244,112 @@ class Guild(_GuildImages):
 
     @property
     def member_cache_complete(self) -> bool:
-        """Whether the retained member roster is known to be complete.
+        """Whether the cached `members` hold the guild's full roster.
 
-        Returns:
-            False for initial snapshots, partial requests, and disabled retention.
+        `False` for the initial guild snapshot, after partial member requests,
+        and when member caching is turned off.
         """
         return self._member_cache_complete
 
     @property
-    def voice_states(self) -> list[VoiceState]:
-        """Voice states in this guild's channels that the session can view.
+    def shard_id(self) -> int:
+        """The gateway shard that receives this guild's events.
 
-        Returns:
-            The cached voice states, or an empty list when the guild is not live state.
+        Computed as ``(guild_id >> 22) % shard_count``; `0` when the client isn't
+        sharded.
+        """
+        count = self._state.shard_count if self._state is not None else None
+        if not count:
+            return 0
+        return (self.id >> 22) % count
+
+    @property
+    def voice_states(self) -> list[VoiceState]:
+        """The cached voice states in this guild's channels you can view.
+
+        Empty when the guild isn't attached to a live client cache.
         """
         if self._state is None:
             return []
         return list(self._state.voice_states.get(self.id, {}).values())
 
     def get_member(self, user_id: int) -> GuildMember | None:
-        """Look up a retained member without making an HTTP request.
+        """Get a cached member by user ID.
+
+        No request is made. The member cache is usually incomplete; use
+        `fetch_member()` when this returns `None`.
 
         Args:
-            user_id: Account ID to look up.
+            user_id: The member's user ID.
 
         Returns:
-            The member, or None when it is not cached.
+            The member, or `None` if it isn't cached.
         """
         return self._members.get(user_id)
 
     def get_channel(self, channel_id: int) -> Channel | None:
-        """Look up a visible cached channel.
+        """Get a cached channel by ID. Threads are not included.
 
         Args:
-            channel_id: Channel ID to look up.
+            channel_id: The channel ID.
 
         Returns:
-            The channel, or None when it is not cached.
+            The channel, or `None` if it isn't cached.
         """
         return self._channels.get(channel_id)
 
     def get_thread(self, thread_id: int) -> Channel | None:
-        """Look up a cached active thread.
+        """Get a cached active thread by ID.
 
         Args:
-            thread_id: Thread ID to look up.
+            thread_id: The thread ID.
 
         Returns:
-            The thread, or None when it is not cached.
+            The thread, or `None` if it isn't cached.
         """
         return self._threads.get(thread_id)
 
     def get_channel_or_thread(self, channel_id: int) -> Channel | None:
-        """Look up a cached channel or active thread.
+        """Get a cached channel or active thread by ID.
 
         Args:
-            channel_id: Channel or thread ID to look up.
+            channel_id: The channel or thread ID.
 
         Returns:
-            The channel or thread, or None when neither is cached.
+            The channel or thread, or `None` if neither is cached.
         """
         return self._channels.get(channel_id) or self._threads.get(channel_id)
 
     def get_role(self, role_id: int) -> Role | None:
-        """Look up a cached role.
+        """Get a cached role by ID.
 
         Args:
-            role_id: Role ID to look up.
+            role_id: The role ID.
 
         Returns:
-            The role, or None when it is not cached.
+            The role, or `None` if it isn't cached.
         """
         return self._roles.get(role_id)
 
+    @property
+    def default_role(self) -> Role | None:
+        """The guild's `@everyone` role, which has the guild's ID.
+
+        `None` when the roles aren't cached.
+        """
+        return self._roles.get(self.id)
+
     @classmethod
     def from_data(cls, data: dict[str, Any], http: HTTPClient | None = None) -> Guild:
-        """Build a Guild from its decoded payload.
+        """Build a guild from a Fluxer guild payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The guild payload, as sent by the API or in a Guild Create
+                event.
+            http: The HTTP client used for API calls on the guild, or `None`.
 
         Returns:
-            A parsed Guild instance.
+            The parsed guild.
         """
         data = {**data.get("properties", {}), **data}
         guild_id = int(data["id"])
@@ -363,18 +436,19 @@ class Guild(_GuildImages):
 
     @property
     def created_at(self) -> datetime:
-        """Return the UTC creation time encoded in this object's snowflake.
-
-        Returns:
-            The result of this operation.
-        """
+        """When the guild was created, in UTC, derived from its ID."""
         return snowflake_to_datetime(self.id)
 
     async def fetch_emojis(self) -> list[Emoji]:
-        """Fetch all emojis in this guild.
+        """Fetch all custom emojis in this guild from the API.
 
         Returns:
-            List of Emoji objects
+            The guild's emojis.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            NotFound: The guild doesn't exist or you aren't in it.
+            HTTPException: Fetching the emojis failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch emojis without HTTPClient")
@@ -387,12 +461,19 @@ class Guild(_GuildImages):
         ]
 
     async def active_threads(self) -> list[Channel]:
-        """Fetch every active thread in this guild the bot can see; bots only.
+        """Fetch every active thread in this guild that you can view.
 
-        The result is not added to the cache, matching discord.py.
+        Bots only. The result is not added to the cache, like the equivalent.
 
         Returns:
-            The active threads, newest first, with ``me`` set for joined threads.
+            The active threads, newest first. `Channel.me` is set on the threads
+            you have joined.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You can't list threads, for example because you aren't a
+                bot.
+            HTTPException: Fetching the threads failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch threads without HTTPClient")
@@ -423,10 +504,15 @@ class Guild(_GuildImages):
 
     # -- Role Management Methods --
     async def fetch_roles(self) -> list[Role]:
-        """Fetch all roles in this guild.
+        """Fetch all roles in this guild from the API.
 
         Returns:
-            List of Role objects
+            The guild's roles, including `@everyone`.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            NotFound: The guild doesn't exist or you aren't in it.
+            HTTPException: Fetching the roles failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch roles without HTTPClient")
@@ -437,6 +523,329 @@ class Guild(_GuildImages):
             for role_data in data
         ]
 
+    async def _create_channel(
+        self,
+        channel_type: ChannelType,
+        name: str,
+        *,
+        category: Snowflake | int | None,
+        overwrites: Mapping[Any, PermissionOverwrite] | None,
+        reason: str | None,
+        nsfw: bool | None = None,
+        **fields: Any,
+    ) -> Channel:
+        if not self._http:
+            raise RuntimeError("Cannot create a channel without HTTPClient")
+        payload = {key: value for key, value in fields.items() if value is not None}
+        if overwrites is not None:
+            payload["permission_overwrites"] = _overwrite_payloads(overwrites)
+        data = await self._http.create_guild_channel(
+            self.id,
+            name=name,
+            type=int(channel_type),
+            parent_id=(category if isinstance(category, int) else category.id)
+            if category is not None
+            else None,
+            nsfw=bool(nsfw),
+            reason=reason,
+            **payload,
+        )
+        channel = _snapshot(Channel.from_data, data, self._http)
+        channel._guild = self
+        return channel
+
+    async def create_text_channel(
+        self,
+        name: str,
+        *,
+        reason: str | None = None,
+        category: Snowflake | int | None = None,
+        news: bool = False,
+        topic: str | None = None,
+        slowmode_delay: int | None = None,
+        nsfw: bool | None = None,
+        overwrites: Mapping[Any, PermissionOverwrite] | None = None,
+        default_auto_archive_duration: ThreadArchiveDuration | None = None,
+        default_thread_slowmode_delay: int | None = None,
+    ) -> Channel:
+        """Create a text channel, or an announcement channel with `news=True`.
+
+        You need the `MANAGE_CHANNELS` permission.
+
+        Args:
+            name: The channel name. Fluxer lowercases text channel names and
+                turns spaces into hyphens unless the guild allows flexible names.
+            reason: The reason shown in the audit log.
+            category: The parent category, or its ID.
+            news: Whether to create an announcement channel.
+            topic: The channel topic, 1 to 1024 characters.
+            slowmode_delay: The slowmode delay in seconds (0 to 21600).
+            nsfw: Whether the channel is age-restricted. By default it inherits.
+            overwrites: Permission overwrites keyed by role or member. Without
+                them, a channel in a category copies the category's overwrites.
+            default_auto_archive_duration: The stored default archive duration
+                for threads. Fluxer does not apply it to new threads.
+            default_thread_slowmode_delay: The slowmode delay new threads get, in
+                seconds.
+
+        Returns:
+            The created channel.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to create channels.
+            HTTPException: Creating the channel failed.
+        """
+        return await self._create_channel(
+            ChannelType.GUILD_ANNOUNCEMENT if news else ChannelType.GUILD_TEXT,
+            name,
+            category=category,
+            overwrites=overwrites,
+            reason=reason,
+            nsfw=nsfw,
+            topic=topic,
+            rate_limit_per_user=slowmode_delay,
+            default_auto_archive_duration=default_auto_archive_duration,
+            default_thread_rate_limit_per_user=default_thread_slowmode_delay,
+        )
+
+    async def create_announcement_channel(
+        self,
+        name: str,
+        *,
+        reason: str | None = None,
+        category: Snowflake | int | None = None,
+        topic: str | None = None,
+        slowmode_delay: int | None = None,
+        nsfw: bool | None = None,
+        overwrites: Mapping[Any, PermissionOverwrite] | None = None,
+    ) -> Channel:
+        """Create an announcement channel.
+
+        Same as `create_text_channel(news=True)`. You need the
+        `MANAGE_CHANNELS` permission.
+
+        Args:
+            name: The channel name.
+            reason: The reason shown in the audit log.
+            category: The parent category, or its ID.
+            topic: The channel topic, 1 to 1024 characters.
+            slowmode_delay: The slowmode delay in seconds (0 to 21600).
+            nsfw: Whether the channel is age-restricted. By default it inherits.
+            overwrites: Permission overwrites keyed by role or member.
+
+        Returns:
+            The created channel.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to create channels.
+            HTTPException: Creating the channel failed.
+        """
+        return await self.create_text_channel(
+            name,
+            reason=reason,
+            category=category,
+            news=True,
+            topic=topic,
+            slowmode_delay=slowmode_delay,
+            nsfw=nsfw,
+            overwrites=overwrites,
+        )
+
+    async def create_voice_channel(
+        self,
+        name: str,
+        *,
+        reason: str | None = None,
+        category: Snowflake | int | None = None,
+        bitrate: int | None = None,
+        user_limit: int | None = None,
+        rtc_region: str | None = None,
+        overwrites: Mapping[Any, PermissionOverwrite] | None = None,
+        nsfw: bool | None = None,
+    ) -> Channel:
+        """Create a voice channel.
+
+        You need the `MANAGE_CHANNELS` permission.
+
+        Args:
+            name: The channel name.
+            reason: The reason shown in the audit log.
+            category: The parent category, or its ID.
+            bitrate: The bitrate in bits per second (8000 to 384000, default
+                64000).
+            user_limit: The most members allowed at once, 0 to 99 (0 for no
+                limit).
+            rtc_region: The voice region ID. By default the region is automatic.
+            overwrites: Permission overwrites keyed by role or member.
+            nsfw: Whether the channel is age-restricted. By default it inherits.
+
+        Returns:
+            The created channel.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to create channels.
+            HTTPException: Creating the channel failed.
+        """
+        return await self._create_channel(
+            ChannelType.GUILD_VOICE,
+            name,
+            category=category,
+            overwrites=overwrites,
+            reason=reason,
+            nsfw=nsfw,
+            bitrate=bitrate,
+            user_limit=user_limit,
+            rtc_region=rtc_region,
+        )
+
+    async def create_category(
+        self,
+        name: str,
+        *,
+        overwrites: Mapping[Any, PermissionOverwrite] | None = None,
+        reason: str | None = None,
+    ) -> Channel:
+        """Create a category. `create_category_channel()` is an alias.
+
+        You need the `MANAGE_CHANNELS` permission.
+
+        Args:
+            name: The category name.
+            overwrites: Permission overwrites keyed by role or member.
+            reason: The reason shown in the audit log.
+
+        Returns:
+            The created category.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to create channels.
+            HTTPException: Creating the category failed.
+        """
+        return await self._create_channel(
+            ChannelType.GUILD_CATEGORY,
+            name,
+            category=None,
+            overwrites=overwrites,
+            reason=reason,
+        )
+
+    create_category_channel = create_category
+
+    async def create_forum(
+        self,
+        name: str,
+        *,
+        topic: str | None = None,
+        category: Snowflake | int | None = None,
+        slowmode_delay: int | None = None,
+        nsfw: bool | None = None,
+        media: bool = False,
+        overwrites: Mapping[Any, PermissionOverwrite] | None = None,
+        reason: str | None = None,
+        default_auto_archive_duration: ThreadArchiveDuration | None = None,
+        default_thread_slowmode_delay: int | None = None,
+        default_sort_order: ForumOrderType | None = None,
+        default_reaction_emoji: EmojiInput | None = None,
+        default_layout: ForumLayoutType | None = None,
+        available_tags: Sequence[ForumTag] | None = None,
+    ) -> Channel:
+        """Create a forum channel, or a media channel with `media=True`.
+
+        You need the `MANAGE_CHANNELS` permission.
+
+        Args:
+            name: The channel name.
+            topic: The posting guidelines, 1 to 4096 characters.
+            category: The parent category, or its ID.
+            slowmode_delay: How long a member waits between new posts, in
+                seconds.
+            nsfw: Whether the channel is age-restricted. By default it inherits.
+            media: Whether to create a media channel.
+            overwrites: Permission overwrites keyed by role or member.
+            reason: The reason shown in the audit log.
+            default_auto_archive_duration: The stored default archive duration.
+                Fluxer does not apply it to new posts.
+            default_thread_slowmode_delay: The slowmode delay new posts get, in
+                seconds.
+            default_sort_order: The default post sort order.
+            default_reaction_emoji: The reaction shown on each post.
+            default_layout: The default post layout. Ignored for media channels.
+            available_tags: The tags posts can apply, at most 20.
+
+        Returns:
+            The created channel.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to create channels.
+            HTTPException: Creating the channel failed.
+        """
+        return await self._create_channel(
+            ChannelType.GUILD_MEDIA if media else ChannelType.GUILD_FORUM,
+            name,
+            category=category,
+            overwrites=overwrites,
+            reason=reason,
+            nsfw=nsfw,
+            topic=topic,
+            rate_limit_per_user=slowmode_delay,
+            default_auto_archive_duration=default_auto_archive_duration,
+            default_thread_rate_limit_per_user=default_thread_slowmode_delay,
+            default_sort_order=int(default_sort_order)
+            if default_sort_order is not None
+            else None,
+            default_reaction_emoji=_emoji_fields(default_reaction_emoji)
+            if default_reaction_emoji is not None
+            else None,
+            default_forum_layout=int(default_layout)
+            if default_layout is not None and not media
+            else None,
+            available_tags=[tag.to_dict() for tag in available_tags]
+            if available_tags is not None
+            else None,
+        )
+
+    async def create_link_channel(
+        self,
+        name: str,
+        *,
+        url: str,
+        category: Snowflake | int | None = None,
+        overwrites: Mapping[Any, PermissionOverwrite] | None = None,
+        reason: str | None = None,
+    ) -> Channel:
+        """Create a link channel, whose only content is an external URL.
+
+        You need the `MANAGE_CHANNELS` permission.
+
+        Args:
+            name: The channel name.
+            url: The ``http`` or ``https`` destination, at most 2048 characters.
+            category: The parent category, or its ID.
+            overwrites: Permission overwrites keyed by role or member.
+            reason: The reason shown in the audit log.
+
+        Returns:
+            The created channel.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to create channels.
+            HTTPException: Creating the channel failed.
+        """
+        return await self._create_channel(
+            ChannelType.GUILD_LINK,
+            name,
+            category=category,
+            overwrites=overwrites,
+            reason=reason,
+            url=url,
+        )
+
     async def create_role(
         self,
         *,
@@ -446,17 +855,25 @@ class Guild(_GuildImages):
         hoist: bool = False,
         mentionable: bool = False,
     ) -> Role:
-        """Create a new role in this guild.
+        """Create a role in this guild.
+
+        You need the `MANAGE_ROLES` permission. Fluxer creates the role at
+        position 1, just above `@everyone`.
 
         Args:
-            name: Role name
-            permissions: Permission bitfield
-            color: Role color
-            hoist: Whether to display role separately
-            mentionable: Whether role can be mentioned
+            name: The role name, or `None` for Fluxer's default name.
+            permissions: The permission bit mask, or `None` for Fluxer's default.
+            color: The role colour as an RGB integer.
+            hoist: Whether the role's members show as their own group.
+            mentionable: Whether members can mention the role.
 
         Returns:
-            Role object
+            The created role.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to create roles.
+            HTTPException: Creating the role failed.
         """
         if not self._http:
             raise RuntimeError("Cannot create role without HTTPClient")
@@ -473,13 +890,18 @@ class Guild(_GuildImages):
 
     # -- Member Management Methods --
     async def fetch_member(self, user_id: int) -> GuildMember:
-        """Fetch a specific member from this guild.
+        """Fetch a member of this guild from the API.
 
         Args:
-            user_id: User ID to fetch
+            user_id: The member's user ID.
 
         Returns:
-            GuildMember object
+            The member.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            NotFound: The user isn't a member of the guild.
+            HTTPException: Fetching the member failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch member without HTTPClient")
@@ -490,14 +912,21 @@ class Guild(_GuildImages):
     async def fetch_members(
         self, *, limit: int = 100, after: int | None = None
     ) -> list[GuildMember]:
-        """Fetch members from this guild.
+        """Fetch one page of members from the API, in ascending user ID order.
+
+        To page through the whole guild, pass the last returned member's ID as
+        `after` in the next call.
 
         Args:
-            limit: Maximum number of members to fetch (1-1000)
-            after: Fetch members after this user ID
+            limit: The maximum number of members to return (1 to 1000).
+            after: Only return members whose user ID is greater than this.
 
         Returns:
-            List of GuildMember objects
+            The members on this page.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            HTTPException: Fetching the members failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch members without HTTPClient")
@@ -510,14 +939,19 @@ class Guild(_GuildImages):
 
     # -- Moderation Methods --
     async def kick(self, user_id: int, *, reason: str | None = None) -> None:
-        """Kick a member from this guild.
+        """Remove a member from this guild.
+
+        You need the `KICK_MEMBERS` permission and a higher role than the member.
 
         Args:
-            user_id: User ID to kick
-            reason: Reason for audit log
+            user_id: The ID of the member to kick.
+            reason: The reason shown in the audit log.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to kick this member.
+            NotFound: The user isn't a member, or is you or the owner.
+            HTTPException: Kicking the member failed.
         """
         if not self._http:
             raise RuntimeError("Cannot kick member without HTTPClient")
@@ -535,15 +969,27 @@ class Guild(_GuildImages):
     ) -> None:
         """Ban a user from this guild.
 
-        Args:
-            user_id: User ID to ban
-            ban_duration_seconds: Duration of the ban in seconds (0 for permanent, or a valid temporary duration)
-            delete_message_days: Number of days to delete messages for (0-7)
-            delete_message_seconds: Number of seconds to delete messages for (0-604800)
-            reason: Reason for audit log
+        You need the `BAN_MEMBERS` permission. The user doesn't have to be a
+        member; if they are, your highest role must be above theirs. Banning a
+        user who is already banned replaces the ban.
 
-        Returns:
-            None.
+        Args:
+            user_id: The ID of the user to ban.
+            ban_duration_seconds: How long the ban lasts, in seconds (60 to
+                63072000), or `0` for a permanent ban.
+            delete_message_days: How many days of the user's guild messages to
+                delete (0 to 7). Ignored by Fluxer when `delete_message_seconds`
+                is set.
+            delete_message_seconds: How many seconds of the user's guild
+                messages to delete (0 to 604800).
+            reason: The reason shown in the audit log and stored on the ban.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to ban this user.
+            NotFound: The user doesn't exist, or is you.
+            HTTPException: Banning the user failed, for example because a value
+                is out of range.
         """
         if not self._http:
             raise RuntimeError("Cannot ban member without HTTPClient")
@@ -558,14 +1004,20 @@ class Guild(_GuildImages):
         )
 
     async def unban(self, user_id: int, *, reason: str | None = None) -> None:
-        """Unban a user from this guild.
+        """Remove a user's ban from this guild.
+
+        You need the `BAN_MEMBERS` permission. The user can then rejoin through
+        an invite; messages deleted by the ban stay deleted.
 
         Args:
-            user_id: User ID to unban
-            reason: Reason for audit log
+            user_id: The ID of the banned user.
+            reason: The reason shown in the audit log.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to unban users.
+            NotFound: The user isn't banned.
+            HTTPException: Removing the ban failed.
         """
         if not self._http:
             raise RuntimeError("Cannot unban user without HTTPClient")
@@ -573,10 +1025,17 @@ class Guild(_GuildImages):
         await self._http.unban_guild_member(self.id, user_id, reason=reason)
 
     async def invites(self) -> list[Invite]:
-        """Fetch invites for this guild.
+        """Fetch every invite in this guild, newest first.
+
+        You need the `MANAGE_GUILD` permission.
 
         Returns:
-            The result of this operation.
+            The guild's invites.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to list invites.
+            HTTPException: Fetching the invites failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch invites without HTTPClient")
@@ -584,13 +1043,25 @@ class Guild(_GuildImages):
         return [Invite.from_data(item, self._http) for item in data]
 
     async def audit_logs(self, **kwargs: Any) -> AuditLog:
-        """Fetch this guild's audit log.
+        """Fetch one page of this guild's audit log, newest first.
+
+        You need the `VIEW_AUDIT_LOG` permission.
 
         Args:
-            **kwargs: Additional options forwarded to the underlying operation.
+            **kwargs: Query filters sent as-is: `limit` (0 to 100, default 50),
+                `before` or `after` (an entry ID; not both), `user_id` (only
+                entries made by this user) and `action_type` (an audit action
+                number).
 
         Returns:
-            The result of this operation.
+            The audit log page, with its entries and the users, webhooks and
+            other objects they reference.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to view the audit log.
+            HTTPException: Fetching the audit log failed, for example because
+                both `before` and `after` were given.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch audit logs without HTTPClient")
@@ -598,10 +1069,15 @@ class Guild(_GuildImages):
         return _snapshot(AuditLog.from_data, data, self._http)
 
     async def fetch_stickers(self) -> list[Sticker]:
-        """Fetch all stickers in this guild.
+        """Fetch all stickers in this guild from the API.
 
         Returns:
-            The requested stickers.
+            The guild's stickers.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            NotFound: The guild doesn't exist or you aren't in it.
+            HTTPException: Fetching the stickers failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch stickers without HTTPClient")
@@ -612,10 +1088,18 @@ class Guild(_GuildImages):
         ]
 
     async def discovery_status(self) -> DiscoveryStatus:
-        """Discovery status.
+        """Fetch this guild's discovery listing status.
+
+        Works for guilds that have never applied too. You need the
+        `MANAGE_GUILD` permission.
 
         Returns:
-            The result of this operation.
+            The guild's discovery application status.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to manage the guild.
+            HTTPException: Fetching the status failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch discovery status without HTTPClient")
@@ -624,13 +1108,26 @@ class Guild(_GuildImages):
         )
 
     async def apply_for_discovery(self, **payload: Any) -> DiscoveryApplication:
-        """Apply for discovery.
+        """Apply to list this guild in discovery.
+
+        You need the `MANAGE_GUILD` permission. The application stays pending
+        until an instance admin reviews it, unless the guild is verified or
+        partnered, in which case it is approved right away.
 
         Args:
-            **payload: Operation-specific fields in the documented request shape.
+            **payload: The application fields sent as the JSON body:
+                `description` (10 to 300 characters, required), `category_type`
+                (a discovery category number, required), `primary_language`
+                (default ``"en-US"``) and `custom_tags` (at most 10).
 
         Returns:
-            The result of this operation.
+            The submitted application.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission, or the description is blocked.
+            HTTPException: Applying failed, for example because the guild has
+                too few members or already applied.
         """
         if not self._http:
             raise RuntimeError("Cannot apply for discovery without HTTPClient")
@@ -642,13 +1139,25 @@ class Guild(_GuildImages):
         )
 
     async def edit_discovery_application(self, **payload: Any) -> DiscoveryApplication:
-        """Edit discovery application.
+        """Edit this guild's pending or approved discovery application.
+
+        You need the `MANAGE_GUILD` permission. The application status doesn't
+        change.
 
         Args:
-            **payload: Operation-specific fields in the documented request shape.
+            **payload: The fields to change, sent as the JSON body:
+                `description`, `category_type`, `primary_language` and
+                `custom_tags` (the full new list).
 
         Returns:
-            The result of this operation.
+            The updated application.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission, or the description is blocked.
+            NotFound: The guild has no application.
+            HTTPException: Editing failed, for example because the application
+                was already rejected or removed.
         """
         if not self._http:
             raise RuntimeError("Cannot edit discovery application without HTTPClient")
@@ -661,10 +1170,16 @@ class Guild(_GuildImages):
         )
 
     async def withdraw_discovery_application(self) -> None:
-        """Withdraw discovery application.
+        """Withdraw this guild's discovery application.
 
-        Returns:
-            None.
+        You need the `MANAGE_GUILD` permission. Withdrawing an approved listing
+        removes the guild from discovery search.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to manage the guild.
+            NotFound: The guild has no application.
+            HTTPException: Withdrawing failed.
         """
         if not self._http:
             raise RuntimeError(
@@ -673,20 +1188,37 @@ class Guild(_GuildImages):
         await self._http.withdraw_discovery_application(self.id)
 
     async def join_discovery(self) -> None:
-        """Join discovery.
+        """Join this guild through discovery, without an invite.
 
-        Returns:
-            The result of this operation.
+        The guild needs an approved discovery listing and invites turned on.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: Invites are off, you are banned, or your account is
+                limited.
+            HTTPException: Joining failed, for example because the guild isn't
+                listed or is full.
+
+        Note:
+            Fluxer documents this route for user accounts; it is not marked as
+            available to bots.
         """
         if not self._http:
             raise RuntimeError("Cannot join discovery guild without HTTPClient")
         return await self._http.join_discovery_guild(self.id)
 
     async def get_vanity_url(self) -> VanityUrl:
-        """Get vanity url.
+        """Fetch this guild's custom invite URL.
+
+        You need the `MANAGE_GUILD` permission.
 
         Returns:
-            The requested vanity url.
+            The custom invite code and its use count.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to manage the guild.
+            HTTPException: Fetching the custom invite URL failed.
         """
         if not self._http:
             raise RuntimeError("Cannot fetch vanity URL without HTTPClient")
@@ -695,13 +1227,24 @@ class Guild(_GuildImages):
         )
 
     async def update_vanity_url(self, code: str) -> VanityUrl:
-        """Update vanity url.
+        """Set this guild's custom invite code.
+
+        You need the `MANAGE_GUILD` permission, and the guild needs the
+        `VANITY_URL` feature.
 
         Args:
-            code: Stable server error code or invite identifier for this operation.
+            code: The new code. Fluxer lowercases it and turns spaces into
+                hyphens; it must be 2 to 32 characters of `a-z`, `0-9` and inner
+                hyphens, and can't contain ``fluxer``.
 
         Returns:
-            The result of this operation.
+            The custom invite code as Fluxer stored it.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission to manage the guild.
+            HTTPException: Setting the code failed, for example because another
+                invite already uses it.
         """
         if not self._http:
             raise RuntimeError("Cannot update vanity URL without HTTPClient")
@@ -712,14 +1255,26 @@ class Guild(_GuildImages):
     async def transfer_ownership(
         self, new_owner_id: int | str, **payload: Any
     ) -> GuildTransferResult:
-        """Transfer ownership.
+        """Make another member the owner of this guild.
+
+        Only the current owner can do this. A bot owner needs no extra
+        verification; a user owner must pass sudo verification fields in
+        `payload`. The previous owner keeps their roles.
 
         Args:
-            new_owner_id: Identity of the new owner used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            new_owner_id: The ID of the member to make the owner. It can't be a
+                bot.
+            **payload: Extra JSON body fields for sudo verification, such as
+                `password`, `mfa_method` and `mfa_code`.
 
         Returns:
-            The result of this operation.
+            The guild ID and its new owner ID.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You aren't the owner, or verification is required.
+            HTTPException: Transferring failed, for example because the
+                password or code was wrong.
         """
         if not self._http:
             raise RuntimeError("Cannot transfer ownership without HTTPClient")
@@ -729,13 +1284,25 @@ class Guild(_GuildImages):
         )
 
     async def bulk_create_emojis(self, emojis: list[dict[str, Any]]) -> BulkEmojiResult:
-        """Bulk create emojis.
+        """Create up to 50 emojis in one request.
+
+        You need the `CREATE_EXPRESSIONS` permission. Items that fail (for
+        example because the guild is full) are reported in the result while the
+        rest are still created.
 
         Args:
-            emojis: Emojis used by this operation.
+            emojis: The emojis to create, each a dict with `name` (2 to 32
+                ASCII letters, digits and underscores) and `image` (base64 image
+                data).
 
         Returns:
-            The result of this operation.
+            The created emojis and the items that failed.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission, or a name is blocked.
+            HTTPException: The request failed, for example because the list is
+                empty or longer than 50.
         """
         if not self._http:
             raise RuntimeError("Cannot create emojis without HTTPClient")
@@ -746,13 +1313,24 @@ class Guild(_GuildImages):
     async def bulk_create_stickers(
         self, stickers: list[dict[str, Any]]
     ) -> BulkStickerResult:
-        """Bulk create stickers.
+        """Create up to 50 stickers in one request.
+
+        You need the `CREATE_EXPRESSIONS` permission. Items that fail are
+        reported in the result while the rest are still created.
 
         Args:
-            stickers: Stickers used by this operation.
+            stickers: The stickers to create, each a dict with `name` (2 to 30
+                characters), `image` (base64 image data) and optionally
+                `description` (1 to 500 characters) and `tags` (at most 10).
 
         Returns:
-            The result of this operation.
+            The created stickers and the items that failed.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: You lack the permission, or a name is blocked.
+            HTTPException: The request failed, for example because the list is
+                empty or longer than 50.
         """
         if not self._http:
             raise RuntimeError("Cannot create stickers without HTTPClient")
@@ -761,13 +1339,26 @@ class Guild(_GuildImages):
         )
 
     async def clone_emoji(self, **payload: Any) -> Emoji:
-        """Clone emoji.
+        """Copy an emoji from any guild into this guild.
+
+        You need the `CREATE_EXPRESSIONS` permission here, and the source guild
+        needs the `CLONE_EMOJI_ENABLED` feature. The copy keeps the source
+        emoji's name.
 
         Args:
-            **payload: Operation-specific fields in the documented request shape.
+            **payload: The JSON body, normally `source_emoji_id` (the ID of the
+                emoji to copy).
 
         Returns:
-            The result of this operation.
+            The new emoji.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: The source guild doesn't allow cloning, or you lack the
+                permission.
+            NotFound: The source emoji doesn't exist.
+            HTTPException: Cloning failed, for example because this guild has no
+                emoji slots left.
         """
         if not self._http:
             raise RuntimeError("Cannot clone emoji without HTTPClient")
@@ -775,13 +1366,25 @@ class Guild(_GuildImages):
         return _snapshot(Emoji.from_data, data, self._http, guild_id=self.id)
 
     async def clone_sticker(self, **payload: Any) -> Sticker:
-        """Clone sticker.
+        """Copy a sticker from any guild into this guild.
+
+        You need the `CREATE_EXPRESSIONS` permission here, and the source guild
+        needs the `CLONE_STICKER_ENABLED` feature. You don't need to be in the
+        source guild.
 
         Args:
-            **payload: Operation-specific fields in the documented request shape.
+            **payload: The JSON body, normally `source_sticker_id` (the ID of the
+                sticker to copy).
 
         Returns:
-            The result of this operation.
+            The new sticker.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            Forbidden: The source guild doesn't allow cloning, or you lack the
+                permission.
+            NotFound: The source sticker doesn't exist.
+            HTTPException: Cloning failed.
         """
         if not self._http:
             raise RuntimeError("Cannot clone sticker without HTTPClient")
@@ -826,46 +1429,62 @@ class Guild(_GuildImages):
         sort_order: SearchSortOrder | None = None,
         include_nsfw: bool | None = None,
     ) -> SearchResponse:
-        """Search messages in this guild using Fluxer's bot-safe current scope.
+        """Search the indexed messages of this guild.
+
+        Only channels where you have `VIEW_CHANNEL` and `READ_MESSAGE_HISTORY`
+        are searched. All filters are optional; list filters marked "all" must
+        all match, the others match any value.
 
         Args:
-            channel_ids: IDs of the channel resources selected by this operation.
-            channel_id: Identity of the channel used by this operation.
-            hits_per_page: Maximum search hits requested in one result page.
-            page: Page number passed to the search operation.
-            cursor: Opaque search continuation values from the preceding result.
-            min_id: Lower message-ID bound for search results.
-            max_id: Upper message-ID bound for search results.
-            content: Text content sent in the message.
-            contents: Contents used by this operation.
-            exact_phrases: Exact phrases used by this operation.
-            exclude_channel_id: Identity of the exclude channel used by this operation.
-            author_id: Identity of the author used by this operation.
-            exclude_author_id: Identity of the exclude author used by this operation.
-            author_type: Author type used by this operation.
-            exclude_author_type: Author type values excluded from search results.
-            mentions: Mentions used by this operation.
-            exclude_mentions: Mentions values excluded from search results.
-            mention_everyone: Mention everyone used by this operation.
-            pinned: Pinned used by this operation.
-            has: Has used by this operation.
-            exclude_has: Has values excluded from search results.
-            embed_type: Embed type used by this operation.
-            exclude_embed_type: Embed type values excluded from search results.
-            embed_provider: Embed provider used by this operation.
-            exclude_embed_provider: Embed provider values excluded from search results.
-            link_hostname: Link hostname used by this operation.
-            exclude_link_hostname: Link hostname values excluded from search results.
-            attachment_filename: Attachment filename used by this operation.
-            exclude_attachment_filename: Attachment filename values excluded from search results.
-            attachment_extension: Attachment extension used by this operation.
-            exclude_attachment_extension: Attachment extension values excluded from search results.
-            sort_by: Sort by used by this operation.
-            sort_order: Sort order used by this operation.
-            include_nsfw: Whether the search may include mature content accessible to the caller.
+            channel_ids: Channel IDs to search in (at most 500).
+            channel_id: An alias of `channel_ids`.
+            hits_per_page: The number of messages per page (1 to 25, default
+                25).
+            page: The page number (1 to 400, default 1).
+            cursor: Not used for paging by Fluxer; leave it out.
+            min_id: Only match messages with an ID above this (exclusive).
+            max_id: Only match messages with an ID below this (exclusive).
+            content: The free-text query (1 to 1024 characters).
+            contents: Alternative free-text queries (at most 100).
+            exact_phrases: Phrases that must all appear (at most 10).
+            exclude_channel_id: Channel IDs to skip (at most 500).
+            author_id: Author user IDs to match (at most 100).
+            exclude_author_id: Author user IDs to skip (at most 100).
+            author_type: Author types to match: ``"user"``, ``"bot"`` or
+                ``"webhook"``.
+            exclude_author_type: Author types to skip.
+            mentions: User IDs that must all be mentioned (at most 100).
+            exclude_mentions: User IDs whose mention excludes a message.
+            mention_everyone: Only match messages with (or without) an everyone
+                mention.
+            pinned: Only match pinned (or unpinned) messages.
+            has: Content types that must all be present, such as ``"image"``,
+                ``"file"``, ``"embed"`` or ``"link"``.
+            exclude_has: Content types that must not be present.
+            embed_type: Embed types that must all be present.
+            exclude_embed_type: Embed types to skip.
+            embed_provider: Embed provider names that must all be present.
+            exclude_embed_provider: Embed provider names to skip.
+            link_hostname: Link hostnames that must all be present.
+            exclude_link_hostname: Link hostnames to skip.
+            attachment_filename: Attachment filenames that must all be present.
+            exclude_attachment_filename: Attachment filenames to skip.
+            attachment_extension: Attachment extensions that must all be present.
+            exclude_attachment_extension: Attachment extensions to skip.
+            sort_by: The field to sort by (default timestamp).
+            sort_order: ``"asc"`` (oldest first) or ``"desc"`` (newest first,
+                the default).
+            include_nsfw: Whether age-restricted channels can give results
+                (default `False`).
 
         Returns:
-            The result of this operation.
+            The matching messages and their channels, or an indexing response
+            when the guild's search index isn't ready yet.
+
+        Raises:
+            RuntimeError: The guild has no HTTP client attached.
+            HTTPException: The search failed, for example because a filter
+                exceeds its limit.
         """
         if not self._http:
             raise RuntimeError("Cannot search messages without HTTPClient")
@@ -910,11 +1529,7 @@ class Guild(_GuildImages):
         return parse_search_response(data, self._http)
 
     def __str__(self) -> str:
-        """Return the object's user-facing text representation.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return the guild name, or ``Guild(<id>)`` when the name is unknown."""
         return self.name or f"Guild({self.id})"
 
 

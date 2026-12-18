@@ -1,6 +1,7 @@
-"""Profile helpers and public types for fluxer.py.
+"""User profile models returned by `Client.fetch_user_profile()`.
 
-This module documents the existing implementation and its supported public surface.
+`UserProfile` is the full profile; `GuildMemberProfile` and `MutualGuild` are
+parts of it.
 """
 
 from __future__ import annotations
@@ -20,15 +21,17 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class GuildMemberProfile:
-    """Per-guild profile customisation of an account.
+    """A user's profile customisation in one guild.
+
+    You get this from `UserProfile.guild_member_profile` when the profile was
+    fetched with a guild.
 
     Attributes:
-        bio: Guild-specific biography, or None.
-        pronouns: Guild-specific pronouns, or None.
-        banner_hash: Guild-specific banner image hash, or None.
-        banner: The guild-specific banner asset, or None.
-        banner_url: URL of the guild-specific banner, or None.
-        accent_color: Guild-specific accent colour as packed 24-bit RGB, or None.
+        bio: The guild-specific biography, or `None`.
+        pronouns: The guild-specific pronouns, or `None`.
+        banner_hash: The hash of the guild-specific banner image, or `None`.
+        accent_color: The guild-specific accent colour as a 24-bit RGB integer,
+            or `None`.
     """
 
     bio: str | None = None
@@ -48,13 +51,13 @@ class GuildMemberProfile:
         guild_id: int | None = None,
         user_id: int | None = None,
     ) -> GuildMemberProfile:
-        """Build a GuildMemberProfile from its decoded payload.
+        """Build a guild member profile from a Fluxer guild member profile object.
 
         Args:
-            data: Guild member profile object.
-            http: Transport used to build asset URLs.
-            guild_id: Guild the profile belongs to.
-            user_id: Account the profile belongs to.
+            data: The guild member profile object.
+            http: HTTP client used to build asset URLs.
+            guild_id: The ID of the guild the profile belongs to.
+            user_id: The ID of the user the profile belongs to.
 
         Returns:
             The parsed profile.
@@ -71,10 +74,9 @@ class GuildMemberProfile:
 
     @property
     def banner(self) -> Asset | None:
-        """The guild-specific banner, or None when none is set or it cannot be addressed.
+        """The guild-specific banner.
 
-        Returns:
-            The banner asset, when set and the guild and account are known.
+        `None` when no banner is set or the guild or user ID is unknown.
         """
         if not self.banner_hash or self._guild_id is None or self._user_id is None:
             return None
@@ -84,22 +86,20 @@ class GuildMemberProfile:
 
     @property
     def banner_url(self) -> str | None:
-        """URL of :attr:`banner`, or None.
-
-        Returns:
-            The banner URL, when available.
-        """
+        """The URL of the guild-specific banner, or `None` when `banner` is `None`."""
         banner = self.banner
         return banner.url if banner else None
 
 
 @dataclass(slots=True)
 class MutualGuild:
-    """A guild both the caller and the profile's account are members of.
+    """A guild that both you and the profile's user are members of.
+
+    You get these from `UserProfile.mutual_guilds`.
 
     Attributes:
-        id: Guild ID.
-        nick: The account's nickname in that guild, or None.
+        id: The ID of the guild.
+        nick: The profile user's nickname in that guild, or `None`.
     """
 
     id: int
@@ -107,10 +107,10 @@ class MutualGuild:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> MutualGuild:
-        """Build a MutualGuild from its decoded payload.
+        """Build a mutual guild from a Fluxer mutual guild object.
 
         Args:
-            data: Mutual guild object.
+            data: The mutual guild object.
 
         Returns:
             The parsed mutual guild.
@@ -120,32 +120,48 @@ class MutualGuild:
 
 @dataclass(slots=True)
 class UserProfile:
-    """Represents a Fluxer user's full profile.
+    """A Fluxer user's full profile.
 
-    This contains profile information that is only available via the
-    GET /users/{id}/profile endpoint, not from basic user objects.
+    You get this from `Client.fetch_user_profile()`; it holds profile data that
+    plain user objects don't carry. Profile privacy can hide fields: when it
+    restricts you, `profile_limited` is `True` and `bio` and `pronouns` are
+    `None`. `str(profile)` gives the user's display name.
 
     Attributes:
-        user: The public representation of the target account.
-        bio: The account-wide biography, or null when none is set.
-        pronouns: The account-wide pronouns, or null when none are set.
-        banner_hash: The image hash of the profile banner, or null when none is set.
-        banner: The profile banner asset, or None.
-        banner_color: The packed 24-bit RGB colour derived from the stored banner, or null.
-        accent_color: The profile accent colour as packed 24-bit RGB, or null when none is set.
-        premium_type: The premium type visible to the caller.
-        premium_since: The premium activation time visible to the caller.
-        premium_lifetime_sequence: The lifetime premium sequence visible to the caller.
-        guild_member: The membership the target account holds in the named guild.
-        guild_member_profile: The per-guild profile customisation of the target account.
-        timezone_offset: The offset of the target profile timezone in minutes from UTC, or null.
-        profile_limited: Whether profile privacy removed restricted fields.
-        mutual_friends: The mutual friends in descending account identifier order.
-        mutual_guilds: The guilds the caller and the target are both members of.
-        raw_data: Original payload preserving absent versus explicit-null privacy fields; excluded from repr.
-        connected_accounts: The verified connections the caller is permitted to see.
-        banner_url: URL for the user's banner, or None if they don't have one.
-        is_premium: Whether this user has premium.
+        user: The user the profile belongs to.
+        bio: The account-wide biography, or `None` when none is set or it is
+            hidden from you.
+        pronouns: The account-wide pronouns, or `None` when none are set or
+            they are hidden from you.
+        banner_hash: The hash of the profile banner image, or `None`.
+        banner_color: The 24-bit RGB colour Fluxer took from the banner, or
+            `None`.
+        accent_color: The profile accent colour as a 24-bit RGB integer, or
+            `None`.
+        premium_type: The user's premium type: `0` none, `1` subscription,
+            `2` lifetime. `None` when the profile is restricted or the user
+            hides it.
+        premium_since: When the user's premium started, as an ISO 8601
+            string. `None` when unknown or hidden.
+        premium_lifetime_sequence: The user's lifetime premium sequence
+            number, or `None` when they have none or hide it.
+        guild_member: The user's membership in the guild the profile was
+            fetched with, or `None` when no guild was given or you don't both
+            belong to it.
+        guild_member_profile: The user's profile in that guild, under the same
+            conditions as `guild_member`.
+        timezone_offset: The user's timezone offset from UTC in minutes, or
+            `None` when it is unset or hidden from you.
+        profile_limited: `True` when profile privacy restricts what you see,
+            otherwise `None`.
+        mutual_friends: Your mutual friends with the user, or `None` when they
+            weren't requested.
+        mutual_guilds: The guilds you and the user share, or `None` when they
+            weren't requested.
+        connected_accounts: The user's verified connections you are allowed to
+            see.
+        raw_data: The full profile payload, which tells a field Fluxer left out
+            apart from an explicit `null`. Hidden from `repr()`.
     """
 
     # The basic user object
@@ -184,15 +200,16 @@ class UserProfile:
         *,
         guild_id: int | None = None,
     ) -> UserProfile:
-        """Construct a UserProfile from raw API data.
+        """Build a user profile from a Fluxer full user profile object.
 
         Args:
-            data: Raw profile object from GET /users/{id}/profile
-            http: HTTPClient for making further requests
-            guild_id: Identity of the guild used by this operation.
+            data: The full user profile object.
+            http: HTTP client bound to the nested models.
+            guild_id: The ID of the guild the profile was fetched with, used
+                for `guild_member` and `guild_member_profile`.
 
         Returns:
-            A new UserProfile instance
+            The parsed profile.
         """
         # Parse the nested user object
         user = User.from_data(data["user"], http)
@@ -245,31 +262,22 @@ class UserProfile:
 
     @property
     def banner(self) -> Asset | None:
-        """The profile banner, or None when none is set.
-
-        Returns:
-            The banner asset, when set.
-        """
+        """The profile banner, or `None` when none is set."""
         if self.banner_hash:
             return Asset._from_banner(self._http, self.user.id, self.banner_hash)
         return None
 
     @property
     def banner_url(self) -> str | None:
-        """URL of :attr:`banner`, or None when none is set.
-
-        Returns:
-            The banner URL, when set.
-        """
+        """The URL of the profile banner, or `None` when none is set."""
         banner = self.banner
         return banner.url if banner else None
 
     @property
     def is_premium(self) -> bool:
-        """Whether this user has premium.
+        """Whether the user has premium, as far as `premium_type` shows.
 
-        Returns:
-            Whether the documented condition holds for the current state.
+        `False` when the premium type is hidden from you.
         """
         return self.premium_type is not None and self.premium_type > 0
 
@@ -277,7 +285,7 @@ class UserProfile:
         """Return the user's display name.
 
         Returns:
-            The result of this operation.
+            The user's display name.
         """
         return self.user.display_name
 

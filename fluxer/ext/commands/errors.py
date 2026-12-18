@@ -1,7 +1,4 @@
-"""Errors helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Exceptions raised by the command framework and the extension loader."""
 
 from __future__ import annotations
 
@@ -9,30 +6,34 @@ from ...errors import FluxerException
 
 
 class CommandError(FluxerException):
-    """Exception indicating command error.
+    """The base class for every error the command framework reports for a command.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    Errors raised while a command is being invoked are passed to the command's local
+    error handler, the cog's `cog_command_error`, and finally the bot's
+    `on_command_error` event.
     """
 
     pass
 
 
 class ConversionError(CommandError):
-    """Exception indicating conversion error.
+    """A converter raised an exception that wasn't a `BadArgument`.
+
+    The built-in converters raise `BadArgument` subclasses, and the command system
+    currently wraps any other converter exception in `CommandInvokeError`, so this
+    class is provided for your own code to raise.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        converter: Converter applied to the command argument.
-        original: Original exception retained for diagnostics.
+        converter: The converter that failed.
+        original: The exception the converter raised.
     """
 
     def __init__(self, converter: object, original: Exception) -> None:
-        """Initialize the conversion error with the supplied configuration.
+        """Create the error.
 
         Args:
-            converter: Converter applied to the command argument.
-            original: Original exception retained for diagnostics.
+            converter: The converter that failed.
+            original: The exception the converter raised.
         """
         self.converter: object = converter
         self.original: Exception = original
@@ -40,244 +41,285 @@ class ConversionError(CommandError):
 
 
 class UserInputError(CommandError):
-    """Exception indicating user input error.
+    """The base class for errors caused by what the user typed.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    Covers missing or malformed arguments and quoting mistakes.
     """
 
     pass
 
 
 class CommandNotFound(CommandError):
-    """Exception indicating command not found.
+    """The message started with a prefix but named no known command.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    The bot reports it to `on_command_error` when the first word after the prefix
+    isn't a registered command or alias. A `Group` also raises it when the word after
+    the group name isn't one of its subcommands and `invoke_without_command` is
+    `False`.
     """
 
     pass
 
 
 class MissingRequiredArgument(UserInputError):
-    """Exception indicating missing required argument.
+    """A required command argument was not given.
+
+    Raised while parsing arguments when the message runs out of text before a
+    parameter without a default value.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        param: Parameter metadata identifying the argument being processed.
+        param: The `inspect.Parameter` that has no value.
     """
 
     def __init__(self, param: object) -> None:
-        """Initialize the missing required argument with the supplied configuration.
+        """Create the error.
 
         Args:
-            param: Parameter metadata identifying the argument being processed.
+            param: The `inspect.Parameter` that has no value.
         """
         self.param: object = param
         super().__init__(f"Missing required argument: {getattr(param, 'name', param)}")
 
 
 class TooManyArguments(UserInputError):
-    """Exception indicating too many arguments.
+    """The user passed more arguments than the command accepts.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    The command system currently ignores extra arguments and doesn't raise this; it
+    is provided so your own code can.
     """
 
     pass
 
 
 class BadArgument(UserInputError):
-    """Exception indicating bad argument.
+    """An argument could not be converted to the parameter's type.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    Raised by the converters and by annotation-based conversion (`int`, `float`,
+    `Literal`, a callable type). Its subclasses say which lookup failed.
     """
 
     pass
 
 
 class BadBoolArgument(BadArgument):
-    """Bad Bool Argument data and behaviour.
+    """A `bool` argument was not a recognised yes/no word.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    Accepted values, case-insensitive: `yes`, `y`, `true`, `t`, `1`, `on`, `enable`
+    and `no`, `n`, `false`, `f`, `0`, `off`, `disable`.
     """
 
     def __init__(self, argument: str) -> None:
-        """Initialize the bad bool argument with the supplied configuration.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The text that could not be read as a boolean.
         """
         super().__init__(f"{argument!r} is not a recognised boolean option")
 
 
-class MemberNotFound(BadArgument):
-    """Member Not Found data and behaviour.
+class RangeError(BadArgument):
+    """A `Range` argument converted but was outside the allowed range.
+
+    For `Range[str, ...]` the limits apply to the length of the text.
 
     Attributes:
-        args: Exception arguments retained by Python.
+        value: The converted value that was out of range: the number, or the text
+            for a `str` range.
+        minimum: The smallest allowed value (or length), or `None` for no minimum.
+        maximum: The largest allowed value (or length), or `None` for no maximum.
     """
 
-    def __init__(self, argument: str) -> None:
-        """Initialize the member not found with the supplied configuration.
+    def __init__(
+        self,
+        value: int | float | str,
+        minimum: int | float | None,
+        maximum: int | float | None,
+    ) -> None:
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            value: The value that was out of range.
+            minimum: The smallest allowed value, or `None`.
+            maximum: The largest allowed value, or `None`.
+        """
+        self.value: int | float | str = value
+        self.minimum: int | float | None = minimum
+        self.maximum: int | float | None = maximum
+        if minimum is not None and maximum is not None:
+            limit = f"between {minimum} and {maximum}"
+        elif minimum is not None:
+            limit = f"at least {minimum}"
+        else:
+            limit = f"at most {maximum}"
+        if isinstance(value, str):
+            length = len(value)
+            unit = "character" if length == 1 else "characters"
+            message = f"Text must be {limit} characters long, got {length} {unit}"
+        else:
+            message = f"Value must be {limit}, got {value}"
+        super().__init__(message)
+
+
+class MemberNotFound(BadArgument):
+    """`MemberConverter` could not fetch a guild member for the argument."""
+
+    def __init__(self, argument: str) -> None:
+        """Create the error.
+
+        Args:
+            argument: The argument text that matched no member.
         """
         super().__init__(f"Member {argument!r} was not found")
 
 
 class GuildNotFound(BadArgument):
-    """Guild Not Found data and behaviour.
-
-    Attributes:
-        args: Exception arguments retained by Python.
-    """
+    """`GuildConverter` could neither find the guild in the cache nor fetch it."""
 
     def __init__(self, argument: str) -> None:
-        """Initialize the guild not found with the supplied configuration.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The argument text that matched no guild.
         """
         super().__init__(f"Guild {argument!r} was not found")
 
 
 class UserNotFound(BadArgument):
-    """User Not Found data and behaviour.
-
-    Attributes:
-        args: Exception arguments retained by Python.
-    """
+    """`UserConverter` could not fetch a user for the argument."""
 
     def __init__(self, argument: str) -> None:
-        """Initialize the user not found with the supplied configuration.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The argument text that matched no user.
         """
         super().__init__(f"User {argument!r} was not found")
 
 
 class MessageNotFound(BadArgument):
-    """Message Not Found data and behaviour.
-
-    Attributes:
-        args: Exception arguments retained by Python.
-    """
+    """`MessageConverter` could not fetch the message from the invoking channel."""
 
     def __init__(self, argument: str) -> None:
-        """Initialize the message not found with the supplied configuration.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The argument text that matched no message.
         """
         super().__init__(f"Message {argument!r} was not found")
 
 
 class ChannelNotFound(BadArgument):
-    """Channel Not Found data and behaviour.
-
-    Attributes:
-        args: Exception arguments retained by Python.
-    """
+    """`TextChannelConverter` (or one of its aliases) could not fetch the channel."""
 
     def __init__(self, argument: str) -> None:
-        """Initialize the channel not found with the supplied configuration.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The argument text that matched no channel.
         """
         super().__init__(f"Channel {argument!r} was not found")
 
 
 class ThreadNotFound(BadArgument):
-    """A thread argument did not match a cached thread in the guild.
+    """`ThreadConverter` found no cached thread in the invoking guild.
+
+    Also raised when the command is used outside a guild.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        argument: The argument that was not found.
+        argument: The argument text that matched no thread.
     """
 
     def __init__(self, argument: str) -> None:
-        """Initialize the error for an unknown thread.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The argument text that matched no thread.
         """
         self.argument: str = argument
         super().__init__(f"Thread {argument!r} not found.")
 
 
 class RoleNotFound(BadArgument):
-    """Role Not Found data and behaviour.
-
-    Attributes:
-        args: Exception arguments retained by Python.
-    """
+    """`RoleConverter` found no role with that ID in the invoking guild."""
 
     def __init__(self, argument: str) -> None:
-        """Initialize the role not found with the supplied configuration.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The argument text that matched no role.
         """
         super().__init__(f"Role {argument!r} was not found")
 
 
 class EmojiNotFound(BadArgument):
-    """Emoji Not Found data and behaviour.
+    """`EmojiConverter` found no custom emoji with that ID in the invoking guild.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    Also raised when the command is used outside a guild.
     """
 
     def __init__(self, argument: str) -> None:
-        """Initialize the emoji not found with the supplied configuration.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The argument text that matched no emoji.
         """
         super().__init__(f"Emoji {argument!r} was not found")
 
 
 class BadColourArgument(BadArgument):
-    """Bad Colour Argument data and behaviour.
-
-    Attributes:
-        args: Exception arguments retained by Python.
-    """
+    """`ColourConverter` could not parse the argument as a colour."""
 
     def __init__(self, argument: str) -> None:
-        """Initialize the bad colour argument with the supplied configuration.
+        """Create the error.
 
         Args:
-            argument: Unconverted command argument text.
+            argument: The text that is not a valid colour.
         """
         super().__init__(f"Colour {argument!r} is invalid")
 
 
-class BadUnionArgument(UserInputError):
-    """Exception indicating bad union argument.
+class BadInviteArgument(BadArgument):
+    """`InviteConverter` could not fetch an invite for the argument.
+
+    The code doesn't exist, the invite expired, or its guild or channel is gone.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        param: Parameter metadata identifying the argument being processed.
-        converters: Alternative converters tried for this argument.
-        errors: Validation or conversion failures retained for caller inspection.
+        argument: The invite code or link that was given.
+    """
+
+    def __init__(self, argument: str) -> None:
+        """Create the error.
+
+        Args:
+            argument: The invite code or link that matched no invite.
+        """
+        self.argument: str = argument
+        super().__init__(f"Invite {argument!r} is invalid or expired")
+
+
+class BadUnionArgument(UserInputError):
+    """None of the types in a `Union` annotation could convert the argument.
+
+    Each type is tried in order; this is raised when all of them fail with
+    `BadArgument`. Unions that include `None` (`Optional`) never raise it: the
+    parameter gets `None` instead.
+
+    Attributes:
+        param: The `inspect.Parameter` being converted, or `None` when
+            `run_converter()` was called without one.
+        converters: The types from the union, in the order they were tried.
+        errors: The `BadArgument` raised by each type, in the same order.
     """
 
     def __init__(
         self, param: object, converters: tuple[object, ...], errors: list[Exception]
     ) -> None:
-        """Initialize the bad union argument with the supplied configuration.
+        """Create the error.
 
         Args:
-            param: Parameter metadata identifying the argument being processed.
-            converters: Alternative converters tried for this argument.
-            errors: Validation or conversion failures retained for caller inspection.
+            param: The parameter, or a label for it.
+            converters: The types that were tried.
+            errors: The error raised by each type.
         """
         self.param: object = param
         self.converters: tuple[object, ...] = converters
@@ -291,94 +333,95 @@ class BadUnionArgument(UserInputError):
 
 
 class ArgumentParsingError(UserInputError):
-    """Exception indicating argument parsing error.
-
-    Attributes:
-        args: Exception arguments retained by Python.
-    """
+    """The base class for quoting errors found while splitting arguments."""
 
     pass
 
 
 class UnexpectedQuoteError(ArgumentParsingError):
-    """Exception indicating unexpected quote error.
+    """A quote mark appeared inside an unquoted argument.
+
+    The argument parser currently accepts quotes inside words and doesn't raise
+    this; it is provided so your own code can.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        quote: Quote used by this operation.
+        quote: The quote character that was found.
     """
 
     def __init__(self, quote: str) -> None:
-        """Initialize the unexpected quote error with the supplied configuration.
+        """Create the error.
 
         Args:
-            quote: Quote used by this operation.
+            quote: The quote character that was found.
         """
         self.quote: str = quote
         super().__init__(f"Unexpected quote mark {quote!r} in argument")
 
 
 class InvalidEndOfQuotedStringError(ArgumentParsingError):
-    """Exception indicating invalid end of quoted string error.
+    """A closing quote was followed directly by a character other than whitespace.
+
+    For example `"hello"world`.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        char: Char used by this operation.
+        char: The character found right after the closing quote.
     """
 
     def __init__(self, char: str) -> None:
-        """Initialize the invalid end of quoted string error with the supplied configuration.
+        """Create the error.
 
         Args:
-            char: Char used by this operation.
+            char: The character found right after the closing quote.
         """
         self.char: str = char
         super().__init__(f"Expected space after closing quote but received {char!r}")
 
 
 class ExpectedClosingQuoteError(ArgumentParsingError):
-    """Exception indicating expected closing quote error.
+    """A quoted argument was never closed.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        close_quote: Close quote used by this operation.
+        close_quote: The quote character that was expected.
     """
 
     def __init__(self, close_quote: str) -> None:
-        """Initialize the expected closing quote error with the supplied configuration.
+        """Create the error.
 
         Args:
-            close_quote: Close quote used by this operation.
+            close_quote: The quote character that was expected.
         """
         self.close_quote: str = close_quote
         super().__init__(f"Expected closing quote {close_quote!r}")
 
 
 class CheckFailure(CommandError):
-    """Exception indicating check failure.
+    """A check prevented the command from running.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    Raised when a global check, a `check_once` check or a command check returns a
+    false value. The built-in checks raise it too, except the permission checks,
+    which raise `MissingPermissions`.
     """
 
     pass
 
 
 class CheckAnyFailure(CheckFailure):
-    """Check Any Failure data and behaviour.
+    """Every check passed to `check_any()` failed.
+
+    `check_any()` currently raises a plain `CheckFailure` instead, so this class is
+    provided for your own code to raise.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        checks: Alternative conditions evaluated by the check decorator.
-        errors: Validation or conversion failures retained for caller inspection.
+        checks: The checks that failed.
+        errors: The errors those checks raised.
     """
 
     def __init__(self, checks: list[object], errors: list[Exception]) -> None:
-        """Initialize the check any failure with the supplied configuration.
+        """Create the error.
 
         Args:
-            checks: Alternative conditions evaluated by the check decorator.
-            errors: Validation or conversion failures retained for caller inspection.
+            checks: The checks that failed.
+            errors: The errors those checks raised.
         """
         self.checks: list[object] = checks
         self.errors: list[Exception] = errors
@@ -386,48 +429,48 @@ class CheckAnyFailure(CheckFailure):
 
 
 class DisabledCommand(CommandError):
-    """Exception indicating disabled command.
-
-    Attributes:
-        args: Exception arguments retained by Python.
-    """
+    """The command was invoked while its `enabled` attribute is `False`."""
 
     pass
 
 
 class CommandInvokeError(CommandError):
-    """Exception indicating command invoke error.
+    """The command, a check or a hook raised an exception that isn't a `CommandError`.
+
+    The original exception is kept in `original` and chained as `__cause__`.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        original: Original exception retained for diagnostics.
+        original: The exception that was raised.
     """
 
     def __init__(self, original: Exception) -> None:
-        """Initialize the command invoke error with the supplied configuration.
+        """Create the error.
 
         Args:
-            original: Original exception retained for diagnostics.
+            original: The exception that was raised.
         """
         self.original: Exception = original
         super().__init__(f"Command raised an exception: {original!r}")
 
 
 class CommandOnCooldown(CommandError):
-    """Exception indicating command on cooldown.
+    """The command is on cooldown for this bucket.
+
+    Raised by commands decorated with `cooldown()` once the bucket has used up its
+    uses for the current window.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        cooldown: Cooldown used by this operation.
-        retry_after: Fractional seconds until the next request may be admitted.
+        cooldown: The command's `CooldownMapping`. Unlike the equivalent, this is the
+            mapping, not the individual `Cooldown` bucket.
+        retry_after: Seconds until the command can be used again.
     """
 
     def __init__(self, cooldown: object, retry_after: float) -> None:
-        """Initialize the command on cooldown with the supplied configuration.
+        """Create the error.
 
         Args:
-            cooldown: Cooldown used by this operation.
-            retry_after: Fractional seconds until the next request may be admitted.
+            cooldown: The command's cooldown mapping.
+            retry_after: Seconds until the command can be used again.
         """
         self.cooldown: object = cooldown
         self.retry_after: float = retry_after
@@ -435,206 +478,219 @@ class CommandOnCooldown(CommandError):
 
 
 class MaxConcurrencyReached(CommandError):
-    """Exception indicating max concurrency reached.
+    """The command already has the most invocations allowed running in this bucket.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    Raised by commands decorated with `max_concurrency(..., wait=False)`.
     """
 
     pass
 
 
 class NotOwner(CheckFailure):
-    """Not Owner data and behaviour.
+    """The author is not an owner of the bot.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    `is_owner()` currently raises a plain `CheckFailure` instead, so this class is
+    provided for your own checks to raise.
     """
 
     pass
 
 
 class MissingRole(CheckFailure):
-    """Missing Role data and behaviour.
+    """The author lacks a required role.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    `has_role()` currently raises a plain `CheckFailure` instead, so this class is
+    provided for your own checks to raise.
     """
 
     pass
 
 
 class MissingAnyRole(CheckFailure):
-    """Missing Any Role data and behaviour.
+    """The author has none of the listed roles.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    `has_any_role()` currently raises a plain `CheckFailure` instead, so this class
+    is provided for your own checks to raise.
     """
 
     pass
 
 
 class MissingPermissions(CheckFailure):
-    """Missing Permissions data and behaviour.
+    """The member is missing permissions that a permission check requires.
+
+    Raised by `has_permissions()`, `has_guild_permissions()`, and also by
+    `bot_has_permissions()` and `bot_has_guild_permissions()` when the bot is the one
+    missing them.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        missing_permissions: Missing permissions used by this operation.
+        missing_permissions: The names of the failing permissions, as given to the
+            check (for example `"manage_messages"`).
     """
 
     def __init__(self, missing_permissions: list[str]) -> None:
-        """Initialize the missing permissions with the supplied configuration.
+        """Create the error.
 
         Args:
-            missing_permissions: Missing permissions used by this operation.
+            missing_permissions: The names of the failing permissions.
         """
         self.missing_permissions: list[str] = missing_permissions
         super().__init__("Missing permissions: " + ", ".join(missing_permissions))
 
 
 class BotMissingPermissions(MissingPermissions):
-    """Bot Missing Permissions data and behaviour.
+    """The bot is missing permissions a check requires.
+
+    `bot_has_permissions()` and `bot_has_guild_permissions()` currently raise
+    `MissingPermissions` instead, so this class is provided for your own checks to
+    raise.
 
     Attributes:
-        args: Exception arguments retained by Python.
-        missing_permissions: Missing permissions used by this operation.
+        missing_permissions: The names of the failing permissions.
     """
 
     pass
 
 
 class BotMissingRole(MissingRole):
-    """Bot Missing Role data and behaviour.
+    """The bot lacks a required role.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    `bot_has_role()` currently raises a plain `CheckFailure` instead, so this class
+    is provided for your own checks to raise.
     """
 
     pass
 
 
 class BotMissingAnyRole(MissingAnyRole):
-    """Bot Missing Any Role data and behaviour.
+    """The bot has none of the listed roles.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    `bot_has_any_role()` currently raises a plain `CheckFailure` instead, so this
+    class is provided for your own checks to raise.
     """
 
     pass
 
 
 class NSFWChannelRequired(CheckFailure):
-    """NSFWChannel Required data and behaviour.
+    """The command needs an NSFW channel.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    `is_nsfw()` currently raises a plain `CheckFailure` instead, so this class is
+    provided for your own checks to raise.
     """
 
     pass
 
 
 class NoPrivateMessage(CheckFailure):
-    """No Private Message data and behaviour.
+    """The command can't be used in direct messages.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    `guild_only()` currently raises a plain `CheckFailure` instead, so this class is
+    provided for your own checks to raise.
     """
 
     pass
 
 
 class PrivateMessageOnly(CheckFailure):
-    """Private Message Only data and behaviour.
+    """The command can only be used in direct messages.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    `dm_only()` currently raises a plain `CheckFailure` instead, so this class is
+    provided for your own checks to raise.
     """
 
     pass
 
 
 class ExtensionError(FluxerException):
-    """Exception indicating extension error.
+    """The base class for errors from loading, unloading or reloading an extension.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
+        name: The extension's module name, as passed to `load_extension()`.
     """
 
     def __init__(self, message: str | None = None, *, name: str) -> None:
-        """Initialize the extension error with the supplied configuration.
+        """Create the error.
 
         Args:
-            message: Server-provided failure description.
-            name: Name to assign or resolve in this operation.
+            message: The error message. Defaults to a generic message naming the
+                extension.
+            name: The extension's module name.
         """
         self.name: str = name
         super().__init__(message or f"Extension {name!r} had an error")
 
 
 class ExtensionAlreadyLoaded(ExtensionError):
-    """Exception indicating extension already loaded.
+    """`load_extension()` was called for an extension that is already loaded.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
+        name: The extension's module name.
     """
 
     pass
 
 
 class ExtensionNotLoaded(ExtensionError):
-    """Exception indicating extension not loaded.
+    """An extension that isn't loaded was unloaded or reloaded.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
+        name: The extension's module name.
     """
 
     pass
 
 
 class NoEntryPointError(ExtensionError):
-    """Exception indicating no entry point error.
+    """The extension module has no `setup` function.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
+        name: The extension's module name.
     """
 
     pass
 
 
 class ExtensionFailed(ExtensionError):
-    """Exception indicating extension failed.
+    """The extension's `setup` function raised an exception.
+
+    Anything `setup` registered before failing is removed again.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
-        original: Original exception retained for diagnostics.
+        name: The extension's module name.
+        original: The exception `setup` raised. Also chained as `__cause__`.
     """
 
     def __init__(self, name: str, original: Exception) -> None:
-        """Initialize the extension failed with the supplied configuration.
+        """Create the error.
 
         Args:
-            name: Name to assign or resolve in this operation.
-            original: Original exception retained for diagnostics.
+            name: The extension's module name.
+            original: The exception `setup` raised.
         """
         self.original: Exception = original
         super().__init__(f"Extension {name!r} raised an error: {original!r}", name=name)
 
 
 class ExtensionNotFound(ExtensionError):
-    """Exception indicating extension not found.
+    """Importing the extension raised `ModuleNotFoundError`.
+
+    This includes a missing import inside the extension module itself; check
+    `__cause__` for the original error.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
+        name: The extension's module name.
     """
 
     pass
 
 
 class CommandRegistrationError(FluxerException):
-    """Exception indicating command registration error.
+    """A command name or alias is already taken.
 
-    Attributes:
-        args: Exception arguments retained by Python.
+    Raised by `add_command()`, `add_cog()` and when changing `case_insensitive`,
+    naming both clashing callbacks and where they are defined. It is not a
+    `CommandError`, so it isn't sent to `on_command_error`.
     """
 
     pass
@@ -649,6 +705,7 @@ __all__ = (
     "TooManyArguments",
     "BadArgument",
     "BadBoolArgument",
+    "RangeError",
     "MemberNotFound",
     "GuildNotFound",
     "UserNotFound",
@@ -658,6 +715,7 @@ __all__ = (
     "RoleNotFound",
     "EmojiNotFound",
     "BadColourArgument",
+    "BadInviteArgument",
     "BadUnionArgument",
     "ArgumentParsingError",
     "UnexpectedQuoteError",

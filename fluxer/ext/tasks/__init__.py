@@ -1,27 +1,46 @@
-"""Init helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Background task loops: the `loop` decorator and the `Loop` it returns."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+log = logging.getLogger(__name__)
+
+
+def _require_coroutine(func: Any, what: str) -> None:
+    if not inspect.iscoroutinefunction(func):
+        raise TypeError(f"The {what} must be a coroutine function")
+
 
 class Loop:
-    """Loop data and behaviour.
+    """A background task that calls a coroutine repeatedly at a fixed interval.
+
+    Create one with the `loop()` decorator rather than directly. When the decorated
+    function is defined in a class (such as a cog), reading it through an instance
+    gives a `Loop` bound to that instance, which receives it as the first
+    argument. The bound loop is stored on the instance, so `self.task.start()` and
+    `self.task.cancel()` act on the same loop.
+
+    An exception raised by an iteration goes to the `error()` handler. Without
+    one, it is logged on the `fluxer.ext.tasks` logger.
+
+    The loop awaits the coroutine, then sleeps for `seconds + minutes * 60 +
+    hours * 3600` before the next iteration. The delay is measured from the end of one
+    iteration to the start of the next, not on a fixed clock.
 
     Attributes:
-        coro: Coroutine function invoked by the task or command wrapper.
-        reconnect: Whether the task loop retries handled transient failures.
-        count: Number of task iterations; None continues until stopped.
-        current_loop: Return the number of completed task iterations.
-        seconds: Seconds contributing to the task interval or timeout.
-        minutes: Minutes contributing to the task interval.
-        hours: Hours contributing to the task interval.
+        coro: The coroutine function called on every iteration.
+        reconnect: Whether the loop keeps running after the coroutine raises an
+            exception. When `False` the first exception ends the loop.
+        count: The number of iterations to run before stopping, or `None` to run
+            until stopped.
+        seconds: The seconds part of the interval between iterations.
+        minutes: The minutes part of the interval between iterations.
+        hours: The hours part of the interval between iterations.
     """
 
     def __init__(
@@ -34,19 +53,25 @@ class Loop:
         reconnect: bool,
         loop: Any = None,
     ) -> None:
-        """Initialize the loop with the supplied configuration.
+        """Create a loop around `coro`.
 
         Args:
-            coro: Coroutine function invoked by the task or command wrapper.
-            seconds: Seconds contributing to the task interval or timeout.
-            hours: Hours contributing to the task interval.
-            minutes: Minutes contributing to the task interval.
-            count: Number of task iterations; None continues until stopped.
-            reconnect: Whether the task loop retries handled transient failures.
-            loop: Loop used by this operation.
+            coro: The coroutine function to call on every iteration.
+            seconds: Seconds added to the delay between iterations.
+            hours: Hours added to the delay between iterations.
+            minutes: Minutes added to the delay between iterations.
+            count: The number of iterations to run, or `None` for no limit.
+            reconnect: Whether to keep looping after the coroutine raises.
+            loop: Accepted for compatibility and ignored; the loop always runs on the
+                running asyncio event loop.
+
+        Raises:
+            TypeError: `coro` is not a coroutine function.
+            ValueError: `count` is 0 or less, or the interval is negative.
         """
-        if not inspect.iscoroutinefunction(coro):
-            raise TypeError("Expected a coroutine function")
+        _require_coroutine(coro, "loop function")
+        if count is not None and count <= 0:
+            raise ValueError("count must be greater than 0 or None")
         self.coro: Callable[..., Awaitable[Any]] = coro
         self.reconnect: bool = reconnect
         self.count: int | None = count
@@ -57,21 +82,34 @@ class Loop:
         self._current_loop = 0
         self._has_failed = False
         self._injected: Any | None = None
+        self._attribute: str = coro.__name__
         self.change_interval(seconds=seconds, minutes=minutes, hours=hours)
 
-    def __get__(self, obj: Any, objtype: type[Any]) -> "Loop":
-        """Bind this descriptor to the supplied instance.
+    def __set_name__(self, owner: type[Any], name: str) -> None:
+        """Remember the attribute name the loop is assigned to in a class body.
 
         Args:
-            obj: Obj used by this operation.
-            objtype: Objtype used by this operation.
+            owner: The class the loop is defined in.
+            name: The attribute name.
+        """
+        self._attribute = name
+
+    def __get__(self, obj: Any, objtype: type[Any]) -> "Loop":
+        """Return the loop bound to `obj`, or the loop itself on the class.
+
+        The first read through an instance creates the bound loop and stores it on
+        the instance under the same name, so later reads return that same object.
+
+        Args:
+            obj: The instance the loop is accessed through, or `None`.
+            objtype: The class the loop is accessed through.
 
         Returns:
-            The result of this operation.
+            The bound loop.
         """
         if obj is None:
             return self
-        copy = type(self)(
+        bound = type(self)(
             self.coro,
             self.seconds,
             self.hours,
@@ -79,30 +117,33 @@ class Loop:
             self.count,
             self.reconnect,
         )
-        copy._before_loop = self._before_loop
-        copy._after_loop = self._after_loop
-        copy._error = self._error
-        copy._injected = obj
-        return copy
+        bound._before_loop = self._before_loop
+        bound._after_loop = self._after_loop
+        bound._error = self._error
+        bound._injected = obj
+        bound._attribute = self._attribute
+        try:
+            setattr(obj, self._attribute, bound)
+        except AttributeError:
+            # An instance without a __dict__ (__slots__) can't keep it; it then
+            # gets a new bound loop on every read.
+            pass
+        return bound
 
     @property
     def current_loop(self) -> int:
-        """Return the number of completed task iterations.
-
-        Returns:
-            The result of this operation.
-        """
+        """The number of iterations completed so far, starting at 0."""
         return self._current_loop
 
     async def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        """Invoke the wrapped callback with the supplied arguments.
+        """Call the wrapped coroutine once, outside the loop.
 
         Args:
-            *args: Positional arguments forwarded to the wrapped callback.
-            **kwargs: Additional options forwarded to the underlying operation.
+            *args: Positional arguments passed to the coroutine.
+            **kwargs: Keyword arguments passed to the coroutine.
 
         Returns:
-            The result of this operation.
+            Whatever the coroutine returns.
         """
         injected = getattr(self, "_injected", None)
         if injected is not None:
@@ -128,6 +169,12 @@ class Loop:
                     self._has_failed = True
                     if self._error:
                         await self._call_hook(self._error, exc)
+                    else:
+                        log.error(
+                            "Unhandled exception in task loop %r",
+                            self.coro.__qualname__,
+                            exc_info=exc,
+                        )
                     if not self.reconnect:
                         raise
                 self._current_loop += 1
@@ -139,129 +186,175 @@ class Loop:
                 await self._call_hook(self._after_loop)
 
     def start(self, *args: Any, **kwargs: Any) -> asyncio.Task[Any]:
-        """Start.
+        """Start the loop in a new asyncio task.
+
+        The `before_loop` hook runs first, and the `after_loop` hook runs when the loop
+        ends for any reason.
 
         Args:
-            *args: Positional arguments forwarded to the wrapped callback.
-            **kwargs: Additional options forwarded to the underlying operation.
+            *args: Positional arguments passed to the coroutine on every iteration.
+            **kwargs: Keyword arguments passed to the coroutine on every iteration.
 
         Returns:
-            The result of this operation.
+            The asyncio task running the loop.
+
+        Raises:
+            RuntimeError: The loop is already running.
         """
         if self._task and not self._task.done():
             raise RuntimeError("Task is already launched")
+        self._current_loop = 0
+        self._has_failed = False
         self._task = asyncio.create_task(self._loop(*args, **kwargs))
         return self._task
 
     def stop(self) -> None:
-        """Stop.
+        """Stop the loop by cancelling its task.
 
-        Returns:
-            None.
+        Same as `cancel()`: the current iteration is interrupted rather than allowed to
+        finish.
         """
         self.cancel()
 
     def cancel(self) -> None:
-        """Cancel.
-
-        Returns:
-            None.
-        """
+        """Cancel the loop's task, if it was started."""
         if self._task:
             self._task.cancel()
 
     def restart(self, *args: Any, **kwargs: Any) -> None:
-        """Restart.
+        """Cancel the loop and start it again once the cancellation has finished.
+
+        The new run starts after the current task has stopped and `after_loop` has
+        run. If the loop isn't running, it is started straight away.
 
         Args:
-            *args: Positional arguments forwarded to the wrapped callback.
-            **kwargs: Additional options forwarded to the underlying operation.
-
-        Returns:
-            None.
+            *args: Positional arguments passed to the coroutine on every iteration.
+            **kwargs: Keyword arguments passed to the coroutine on every iteration.
         """
-        self.cancel()
-        self.start(*args, **kwargs)
+        task = self._task
+        if task is None or task.done():
+            self.start(*args, **kwargs)
+            return
+
+        def start_again(_finished: asyncio.Task[Any]) -> None:
+            if not self.is_running():
+                self.start(*args, **kwargs)
+
+        task.add_done_callback(start_again)
+        task.cancel()
 
     def get_task(self) -> asyncio.Task[Any] | None:
-        """Return the asyncio task currently running this loop, if any.
+        """Return the asyncio task created by the last `start()`.
 
         Returns:
-            The requested task, or None when no matching value is available.
+            The task, or `None` if the loop was never started. The task may already be
+            finished.
         """
         return self._task
 
     def is_running(self) -> bool:
-        """Return whether the loop's asyncio task is still active.
+        """Check whether the loop's task has been started and isn't finished yet.
 
         Returns:
-            Whether the documented condition holds for the current state.
+            `True` if the loop is running.
         """
         return self._task is not None and not self._task.done()
 
     def failed(self) -> bool:
-        """Return whether the task loop stopped because of an unhandled failure.
+        """Check whether any iteration has raised an exception.
+
+        This is set on the first exception, even if `reconnect` lets the loop go on,
+        and cleared when the loop is started again.
 
         Returns:
-            Whether the documented condition holds for the current state.
+            `True` if an iteration has failed.
         """
         return self._has_failed
 
     def before_loop(
         self, coro: Callable[..., Awaitable[Any]]
     ) -> Callable[..., Awaitable[Any]]:
-        """Register the coroutine run before task iterations begin.
+        """Register a coroutine to run once before the first iteration.
+
+        Use it as a decorator, for example to wait for `Client.wait_until_ready()`.
 
         Args:
-            coro: Coroutine function invoked by the task or command wrapper.
+            coro: The coroutine function to run. It takes no arguments other than the
+                bound instance, if any.
 
         Returns:
-            The configured decorator or callback wrapper.
+            `coro`, unchanged.
+
+        Raises:
+            TypeError: `coro` is not a coroutine function.
         """
+        _require_coroutine(coro, "before_loop hook")
         self._before_loop = coro
         return coro
 
     def after_loop(
         self, coro: Callable[..., Awaitable[Any]]
     ) -> Callable[..., Awaitable[Any]]:
-        """Register the coroutine run when the task loop exits.
+        """Register a coroutine to run once after the loop ends.
+
+        It runs whether the loop finished its `count`, was cancelled or stopped because
+        of an exception.
 
         Args:
-            coro: Coroutine function invoked by the task or command wrapper.
+            coro: The coroutine function to run. It takes no arguments other than the
+                bound instance, if any.
 
         Returns:
-            The configured decorator or callback wrapper.
+            `coro`, unchanged.
+
+        Raises:
+            TypeError: `coro` is not a coroutine function.
         """
+        _require_coroutine(coro, "after_loop hook")
         self._after_loop = coro
         return coro
 
     def error(
         self, coro: Callable[[Exception], Awaitable[Any]]
     ) -> Callable[[Exception], Awaitable[Any]]:
-        """Error.
+        """Register a coroutine to handle exceptions raised by an iteration.
+
+        Use it as a decorator. The handler receives the exception (after the bound
+        instance, if any) and replaces the default logging. Afterwards the loop
+        continues if `reconnect` is `True`; otherwise the exception is re-raised and
+        the loop ends.
 
         Args:
-            coro: Coroutine function invoked by the task or command wrapper.
+            coro: The coroutine function that handles the exception.
 
         Returns:
-            The configured decorator or callback wrapper.
+            `coro`, unchanged.
+
+        Raises:
+            TypeError: `coro` is not a coroutine function.
         """
+        _require_coroutine(coro, "error handler")
         self._error = coro
         return coro
 
     def change_interval(
         self, *, seconds: float = 0, minutes: float = 0, hours: float = 0
     ) -> None:
-        """Update the interval used between task-loop iterations.
+        """Change the delay between iterations.
+
+        The new interval applies from the next sleep onwards. The parts are added
+        together, so `change_interval(minutes=1, seconds=30)` means 90 seconds.
 
         Args:
-            seconds: Seconds contributing to the task interval or timeout.
-            minutes: Minutes contributing to the task interval.
-            hours: Hours contributing to the task interval.
+            seconds: The seconds part of the new interval.
+            minutes: The minutes part of the new interval.
+            hours: The hours part of the new interval.
 
-        Returns:
-            None.
+        Raises:
+            ValueError: The total interval is negative.
         """
+        if seconds + minutes * 60 + hours * 3600 < 0:
+            raise ValueError("The loop interval can't be negative")
         self.seconds: float = seconds
         self.minutes: float = minutes
         self.hours: float = hours
@@ -276,18 +369,36 @@ def loop(
     reconnect: bool = True,
     loop: Any = None,
 ) -> Callable[[Callable[..., Awaitable[Any]]], Loop]:
-    """Wrap an async function in the existing interval task loop.
+    """Turn a coroutine function into a background `Loop`.
+
+    The interval is the sum of `seconds`, `minutes` and `hours`. With all three at 0
+    the next iteration starts as soon as the previous one finishes.
 
     Args:
-        seconds: Seconds contributing to the task interval or timeout.
-        minutes: Minutes contributing to the task interval.
-        hours: Hours contributing to the task interval.
-        count: Number of task iterations; None continues until stopped.
-        reconnect: Whether the task loop retries handled transient failures.
-        loop: Loop used by this operation.
+        seconds: The seconds part of the interval between iterations.
+        minutes: The minutes part of the interval between iterations.
+        hours: The hours part of the interval between iterations.
+        count: The number of iterations to run, or `None` to run until stopped.
+        reconnect: Whether to keep looping after an iteration raises an exception.
+        loop: Accepted for compatibility and ignored.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that wraps the function in a `Loop`.
+
+    Raises:
+        TypeError: The decorated function is not a coroutine function.
+        ValueError: `count` is 0 or less, or the interval is negative.
+
+    Example:
+        ```python
+        from fluxer.ext import tasks
+
+        @tasks.loop(minutes=5)
+        async def heartbeat():
+            print("still alive")
+
+        heartbeat.start()
+        ```
     """
 
     def decorator(func: Callable[..., Awaitable[Any]]) -> Loop:

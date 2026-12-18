@@ -1,7 +1,4 @@
-"""View helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `StringView` cursor that splits message text into command arguments."""
 
 from __future__ import annotations
 
@@ -11,21 +8,23 @@ from .errors import ExpectedClosingQuoteError, InvalidEndOfQuotedStringError
 
 
 class StringView:
-    """Cursor over command argument text with whitespace and quoted-word parsing.
+    """A cursor over message text that reads command arguments one at a time.
+
+    The command system creates one per message and stores it as `Context.view`. Words
+    are split on whitespace; an argument starting with `"` or `'` runs until the
+    matching closing quote, and a backslash escapes the next character inside quotes.
 
     Attributes:
-        buffer: Original command argument text.
-        index: Zero-based position in the current sequence.
-        previous: Position saved before the previous read, used by undo().
-        current: Return the character at the current parser position, when available.
-        eof: Return whether the parser has reached the end of its input.
+        buffer: The full text being parsed.
+        index: The current zero-based position in `buffer`.
+        previous: The position before the last read, restored by `undo()`.
     """
 
     def __init__(self, buffer: str) -> None:
-        """Initialize the string view with the supplied configuration.
+        """Create a view positioned at the start of `buffer`.
 
         Args:
-            buffer: Original command argument text.
+            buffer: The text to parse, usually the message content.
         """
         self.buffer: str = buffer
         self.index: int = 0
@@ -33,35 +32,23 @@ class StringView:
 
     @property
     def current(self) -> str | None:
-        """Return the character at the current parser position, when available.
-
-        Returns:
-            The result of this operation.
-        """
+        """The character at the current position, or `None` at the end of the text."""
         return None if self.eof else self.buffer[self.index]
 
     @property
     def eof(self) -> bool:
-        """Return whether the parser has reached the end of its input.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Whether the cursor has reached the end of the text."""
         return self.index >= len(self.buffer)
 
     def undo(self) -> None:
-        """Restore the parser position saved before the last read.
-
-        Returns:
-            None.
-        """
+        """Move the cursor back to where it was before the last read."""
         self.index = self.previous
 
     def skip_ws(self) -> bool:
-        """Advance past whitespace and report whether the position changed.
+        """Advance past any whitespace at the current position.
 
         Returns:
-            Whether the documented condition holds for the current state.
+            `True` if at least one whitespace character was skipped.
         """
         pos = self.index
         while not self.eof and self.buffer[self.index].isspace():
@@ -69,13 +56,13 @@ class StringView:
         return self.index > pos
 
     def skip_string(self, string: str) -> bool:
-        """Consume a matching literal at the current parser position.
+        """Consume `string` if the text continues with it at the current position.
 
         Args:
-            string: Text being parsed or matched.
+            string: The literal text to match.
 
         Returns:
-            Whether the documented condition holds for the current state.
+            `True` if `string` matched and was consumed, `False` otherwise.
         """
         if self.buffer.startswith(string, self.index):
             self.previous = self.index
@@ -84,10 +71,10 @@ class StringView:
         return False
 
     def read_rest(self) -> str:
-        """Consume and return the unparsed remainder of the argument text.
+        """Consume everything from the current position to the end of the text.
 
         Returns:
-            The result of this operation.
+            The rest of the text, unstripped.
         """
         result = self.buffer[self.index :]
         self.previous = self.index
@@ -95,10 +82,10 @@ class StringView:
         return result
 
     def get_word(self) -> str:
-        """Consume the next whitespace-delimited argument.
+        """Skip leading whitespace and consume the next whitespace-delimited word.
 
         Returns:
-            The requested word.
+            The word, or an empty string at the end of the text.
         """
         self.skip_ws()
         self.previous = self.index
@@ -107,10 +94,19 @@ class StringView:
         return self.buffer[self.previous : self.index]
 
     def get_quoted_word(self) -> str:
-        """Consume the next argument, interpreting the supported quotation syntax.
+        """Consume the next argument, honouring quotes.
+
+        If the argument starts with `"` or `'`, everything up to the matching closing
+        quote is returned without the quotes, with backslash escapes resolved.
+        Otherwise this behaves like `get_word()`.
 
         Returns:
-            The requested quoted word.
+            The argument text, or an empty string at the end of the text.
+
+        Raises:
+            ExpectedClosingQuoteError: The closing quote is missing.
+            InvalidEndOfQuotedStringError: The closing quote is followed directly by
+                a non-whitespace character.
         """
         self.skip_ws()
         if self.eof:
@@ -143,13 +139,15 @@ class StringView:
         return "".join(out)
 
     def find_prefix(self, prefixes: str | list[str] | tuple[str, ...]) -> str | None:
-        """Find a matching command prefix in the parser's input.
+        """Find which of `prefixes` the text starts with.
+
+        Longer prefixes are tried first. The cursor is not moved.
 
         Args:
-            prefixes: Prefixes used by this operation.
+            prefixes: One prefix or a sequence of prefixes to try.
 
         Returns:
-            The result of this operation.
+            The matching prefix, or `None` if the text starts with none of them.
         """
         if isinstance(prefixes, str):
             prefixes = (prefixes,)

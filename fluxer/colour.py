@@ -1,19 +1,16 @@
-"""Colour helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `Colour` class (also exported as `Color`) for embed and role colours."""
 
 from __future__ import annotations
 
 
 class Colour:
-    """Integer RGB colour helper for Fluxer payloads.
+    """A 24-bit RGB colour, as used for embed and role colours.
+
+    `Color` is an alias of this class. Compare colours with `==`, turn one into its
+    integer with `int(colour)` and into a ``#rrggbb`` string with `str(colour)`.
 
     Attributes:
-        value: Stored integer value represented by this wrapper.
-        r: Return the red component of this packed colour.
-        g: Return the green component of this packed colour.
-        b: Return the blue component of this packed colour.
+        value: The packed colour as an integer, from ``0x000000`` to ``0xFFFFFF``.
     """
 
     value: int
@@ -21,10 +18,14 @@ class Colour:
     __slots__ = ("value",)
 
     def __init__(self, value: int = 0) -> None:
-        """Initialize the colour with the supplied configuration.
+        """Create a colour from its packed integer value.
 
         Args:
-            value: Value to convert, assign, or compare.
+            value: The packed RGB value, from ``0x000000`` to ``0xFFFFFF``.
+                Defaults to ``0`` (black).
+
+        Raises:
+            ValueError: `value` is outside that range.
         """
         if not 0 <= int(value) <= 0xFFFFFF:
             raise ValueError("colour value must be between 0x000000 and 0xFFFFFF")
@@ -32,36 +33,46 @@ class Colour:
 
     @classmethod
     def default(cls) -> "Colour":
-        """Default.
+        """Create a colour with a value of ``0``.
 
         Returns:
-            The result of this operation.
+            A black `Colour`.
         """
         return cls(0)
 
     @classmethod
     def from_rgb(cls, r: int, g: int, b: int) -> "Colour":
-        """Build a packed colour from red, green, and blue components.
+        """Create a colour from its red, green and blue components.
 
         Args:
-            r: Red component from 0 through 255.
-            g: Green component from 0 through 255.
-            b: Blue component from 0 through 255.
+            r: The red component, from 0 to 255.
+            g: The green component, from 0 to 255.
+            b: The blue component, from 0 to 255.
 
         Returns:
-            A parsed Colour instance.
+            The packed `Colour`.
+
+        Raises:
+            ValueError: The packed value is outside ``0x000000`` to ``0xFFFFFF``.
         """
         return cls((r << 16) + (g << 8) + b)
 
     @classmethod
     def from_str(cls, value: str) -> "Colour":
-        """Parse the supported hexadecimal or RGB colour notation.
+        """Create a colour from a string.
+
+        Accepted formats are ``#rrggbb``, ``0xrrggbb``, a bare hex number such as
+        ``ff0000``, and ``rgb(r, g, b)``. Surrounding whitespace is ignored.
 
         Args:
-            value: Value to convert, assign, or compare.
+            value: The string to parse.
 
         Returns:
-            A parsed Colour instance.
+            The parsed `Colour`.
+
+        Raises:
+            ValueError: The string isn't in one of the accepted formats, or the
+                colour is out of range.
         """
         value = value.strip()
         if value.startswith("#"):
@@ -77,71 +88,44 @@ class Colour:
 
     @property
     def r(self) -> int:
-        """Return the red component of this packed colour.
-
-        Returns:
-            The result of this operation.
-        """
+        """The red component, from 0 to 255."""
         return (self.value >> 16) & 0xFF
 
     @property
     def g(self) -> int:
-        """Return the green component of this packed colour.
-
-        Returns:
-            The result of this operation.
-        """
+        """The green component, from 0 to 255."""
         return (self.value >> 8) & 0xFF
 
     @property
     def b(self) -> int:
-        """Return the blue component of this packed colour.
-
-        Returns:
-            The result of this operation.
-        """
+        """The blue component, from 0 to 255."""
         return self.value & 0xFF
 
     def to_rgb(self) -> tuple[int, int, int]:
-        """Return the red, green, and blue components in that order.
+        """Return the colour as a tuple of components.
 
         Returns:
-            The result of this operation.
+            A ``(red, green, blue)`` tuple, each from 0 to 255.
         """
         return self.r, self.g, self.b
 
     def __int__(self) -> int:
-        """Return the stored integer value.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return the packed integer value."""
         return self.value
 
     def __str__(self) -> str:
-        """Return the object's user-facing text representation.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return the colour as a ``#rrggbb`` hex string."""
         return f"#{self.value:06x}"
 
     def __repr__(self) -> str:
-        """Return a diagnostic representation of this object.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return a debug representation showing the hex value."""
         return f"<Colour value=0x{self.value:06x}>"
 
     def __eq__(self, other: object) -> bool:
-        """Compare this object with another value using its identity semantics.
+        """Return whether `other` is a `Colour` with the same value.
 
         Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
+            other: The object to compare with.
         """
         return isinstance(other, Colour) and other.value == self.value
 

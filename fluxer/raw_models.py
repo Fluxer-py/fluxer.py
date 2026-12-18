@@ -1,8 +1,8 @@
-"""Raw gateway event payloads, dispatched as ``on_raw_*`` events.
+"""Payload objects for the `on_raw_*` events.
 
-Raw events fire whether or not the affected entity is cached, mirroring
-discord.py. Each one keeps the original payload and, where the library holds
-it, the cached entity as it was before the event.
+Raw events fire whether or not the affected message, member or thread is cached,
+like the equivalent. Each payload carries the IDs from the gateway event, the
+original payload, and the cached object when the library has one.
 """
 
 from __future__ import annotations
@@ -27,14 +27,19 @@ def _maybe_int(value: Any) -> int | None:
 
 
 class RawMessageDeleteEvent:
-    """Payload of ``on_raw_message_delete``.
+    """The payload of `on_raw_message_delete`, from a Message Delete event.
+
+    It fires for every deleted message, cached or not; `on_message_delete` fires
+    only when the message was cached.
 
     Attributes:
-        message_id: The deleted message's ID.
-        channel_id: The channel the message was in.
-        guild_id: The guild the channel belongs to, if any.
-        cached_message: The message from the cache, or None when it was not cached.
-        raw_data: Original payload; excluded from repr.
+        message_id: The ID of the deleted message.
+        channel_id: The ID of the channel the message was in.
+        guild_id: The ID of the guild the channel belongs to, or `None` in a DM
+            or group DM.
+        cached_message: The deleted message from the message cache, or `None`
+            when it wasn't cached.
+        raw_data: The Message Delete payload.
     """
 
     message_id: int | None
@@ -42,10 +47,10 @@ class RawMessageDeleteEvent:
     guild_id: int | None
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        """Parse a Message Delete payload.
+        """Build the payload from a Message Delete event.
 
         Args:
-            data: Message Delete payload.
+            data: The Message Delete payload.
         """
         self.message_id = _maybe_int(data.get("id"))
         self.channel_id = _maybe_int(data.get("channel_id"))
@@ -55,14 +60,19 @@ class RawMessageDeleteEvent:
 
 
 class RawBulkMessageDeleteEvent:
-    """Payload of ``on_raw_bulk_message_delete``.
+    """The payload of `on_raw_bulk_message_delete`, from Message Delete Bulk.
+
+    It fires for every bulk delete, cached or not; `on_bulk_message_delete`
+    fires only when at least one of the messages was cached.
 
     Attributes:
-        message_ids: The deleted messages' IDs.
-        channel_id: The channel the messages were in.
-        guild_id: The guild the channel belongs to, if any.
-        cached_messages: The deleted messages that were cached.
-        raw_data: Original payload; excluded from repr.
+        message_ids: The IDs of the deleted messages.
+        channel_id: The ID of the channel the messages were in.
+        guild_id: The ID of the guild the channel belongs to, or `None` when
+            the payload has none.
+        cached_messages: The deleted messages that were in the message cache.
+            Empty when none were cached.
+        raw_data: The Message Delete Bulk payload.
     """
 
     message_ids: list[int]
@@ -70,10 +80,10 @@ class RawBulkMessageDeleteEvent:
     guild_id: int | None
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        """Parse a Message Delete Bulk payload.
+        """Build the payload from a Message Delete Bulk event.
 
         Args:
-            data: Message Delete Bulk payload.
+            data: The Message Delete Bulk payload.
         """
         raw_ids = data.get("ids", data.get("message_ids", []))
         ids = raw_ids if isinstance(raw_ids, Iterable) else []
@@ -85,16 +95,21 @@ class RawBulkMessageDeleteEvent:
 
 
 class RawMessageUpdateEvent:
-    """Payload of ``on_raw_message_edit``.
+    """The payload of `on_raw_message_edit`, from a Message Update event.
+
+    It fires for every edit, cached or not; `on_message_edit` fires only when
+    the message was cached.
 
     Attributes:
-        message_id: The edited message's ID.
-        channel_id: The channel the message is in.
-        guild_id: The guild the channel belongs to, if any.
-        data: The complete updated message payload.
-        message: The updated message.
-        cached_message: A copy of the message before the edit, or None when it
-            was not cached.
+        message_id: The ID of the edited message.
+        channel_id: The ID of the channel the message is in.
+        guild_id: The ID of the guild the channel belongs to, or `None` in a DM
+            or group DM.
+        data: The Message Update payload, the full updated message object.
+        message: The updated message, built from `data` and stored in the
+            message cache.
+        cached_message: A copy of the message as it was before the edit, or
+            `None` when it wasn't cached.
     """
 
     message_id: int | None
@@ -102,10 +117,10 @@ class RawMessageUpdateEvent:
     guild_id: int | None
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        """Parse a Message Update payload.
+        """Build the payload from a Message Update event.
 
         Args:
-            data: Message Update payload.
+            data: The Message Update payload.
         """
         self.message_id = _maybe_int(data.get("id"))
         self.channel_id = _maybe_int(data.get("channel_id"))
@@ -116,21 +131,25 @@ class RawMessageUpdateEvent:
 
 
 class RawMemberRemoveEvent:
-    """Payload of ``on_raw_member_remove``.
+    """The payload of `on_raw_member_remove`, from a Guild Member Remove event.
+
+    It fires whenever a member leaves, is kicked or is banned, cached or not;
+    `on_member_remove` fires only when the member was cached.
 
     Attributes:
-        guild_id: The guild the user left.
+        guild_id: The ID of the guild the user left.
         user: The cached member when there was one, otherwise the user. Fluxer
-            sends only the user ID, so an uncached user has no other fields.
-        raw_data: Original payload; excluded from repr.
+            sends only the user ID, so a user that isn't cached has only `id`
+            set.
+        raw_data: The Guild Member Remove payload.
     """
 
     def __init__(self, data: Mapping[str, Any], user: User | GuildMember) -> None:
-        """Parse a Guild Member Remove payload.
+        """Build the payload from a Guild Member Remove event.
 
         Args:
-            data: Guild Member Remove payload.
-            user: The resolved member or user.
+            data: The Guild Member Remove payload.
+            user: The cached member, or the user resolved from the payload.
         """
         self.guild_id: int = int(data["guild_id"])
         self.user: User | GuildMember = user
@@ -138,22 +157,27 @@ class RawMemberRemoveEvent:
 
 
 class RawTypingEvent:
-    """Payload of ``on_raw_typing``.
+    """The payload of `on_raw_typing`, from a Typing Start event.
+
+    It fires for every Typing Start; `on_typing` fires only when both the
+    channel and the user are known.
 
     Attributes:
-        channel_id: The channel the user is typing in.
-        user_id: The user that started typing.
-        timestamp: When typing started.
-        guild_id: The guild the channel belongs to, if any.
-        user: The resolved member or user, or None when it is unknown.
-        raw_data: Original payload; excluded from repr.
+        channel_id: The ID of the channel the user is typing in.
+        user_id: The ID of the user who started typing.
+        timestamp: When the user started typing, in UTC.
+        guild_id: The ID of the guild the channel belongs to, or `None` in a DM
+            or group DM.
+        user: The typing member (in a guild) or user, from the cache or the
+            payload's member object. `None` when neither has it.
+        raw_data: The Typing Start payload.
     """
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        """Parse a Typing Start payload.
+        """Build the payload from a Typing Start event.
 
         Args:
-            data: Typing Start payload.
+            data: The Typing Start payload.
         """
         self.channel_id: int = int(data["channel_id"])
         self.user_id: int = int(data["user_id"])
@@ -166,18 +190,27 @@ class RawTypingEvent:
 
 
 class RawPresenceUpdateEvent:
-    """Payload of ``on_raw_presence_update``.
+    """The payload of `on_raw_presence_update`, from a Presence Update event.
+
+    It fires for every Presence Update, whether or not the member is cached;
+    `on_presence_update` fires only for cached members. Presences inside
+    Presence Update Bulk and member chunks update the cache without this event.
 
     Attributes:
-        user_id: The user the presence belongs to.
-        guild_id: The guild the presence arrived through, if any.
-        guild: The cached guild, if any.
-        status: The published status.
-        raw_status: The published status as the wire string.
-        mobile: Whether the active status comes from a mobile session.
-        afk: Whether every one of the user's sessions is away.
-        custom_status: The user's custom status, or None.
-        raw_data: Original payload; excluded from repr.
+        user_id: The ID of the user the presence belongs to.
+        guild_id: The ID of the guild the presence came through, or `None`.
+        guild: The cached guild for `guild_id`, or `None` when there is no
+            guild or it isn't cached.
+        status: The user's status. An unknown status string becomes
+            `Status.offline`.
+        raw_status: The status exactly as Fluxer sent it, such as `"online"`
+            or `"dnd"`.
+        mobile: Whether the user's active status comes from a mobile session.
+        afk: Whether every one of the user's sessions is away. Always `False`
+            when `mobile` is `True`.
+        custom_status: The user's custom status, or `None` when they have none
+            or are offline.
+        raw_data: The presence object.
     """
 
     def __init__(
@@ -186,11 +219,12 @@ class RawPresenceUpdateEvent:
         *,
         guild_id: int | None = None,
     ) -> None:
-        """Parse a presence object.
+        """Build the payload from a presence object.
 
         Args:
-            data: Presence object.
-            guild_id: Guild context for a presence inside Presence Update Bulk.
+            data: The presence object.
+            guild_id: The guild ID to use when the presence object has none,
+                as for presences inside Presence Update Bulk.
         """
         self.user_id: int = int(data["user"]["id"])
         self.guild_id: int | None = _maybe_int(data.get("guild_id")) or guild_id
@@ -220,38 +254,53 @@ class _RawThreadEvent:
 
 
 class RawThreadUpdateEvent(_RawThreadEvent):
-    """Payload of ``on_raw_thread_update``.
+    """The payload of `on_raw_thread_update`, from a Thread Update event.
+
+    It fires only for threads in cached guilds. `on_thread_update` fires as
+    well when the thread was cached before the update; otherwise
+    `on_thread_join` fires.
 
     Attributes:
-        thread_id: The updated thread's ID.
-        thread_type: The thread's channel type.
-        guild_id: The thread's guild.
-        parent_id: The thread's parent channel.
-        thread: The cached thread before the update, or None when it was not cached.
-        data: The complete updated thread payload.
-        raw_data: Original payload; excluded from repr.
+        thread_id: The ID of the updated thread.
+        thread_type: The thread's channel type as a raw integer, or `None`
+            when the payload omits it.
+        guild_id: The ID of the thread's guild.
+        parent_id: The ID of the thread's parent channel, or `None` when the
+            payload omits it.
+        thread: The updated thread, or `None` when it wasn't cached before the
+            update.
+        data: The Thread Update payload, the full updated thread channel.
+        raw_data: The Thread Update payload (the same object as `data`).
     """
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        """Parse a Thread Update payload.
+        """Build the payload from a Thread Update event.
 
         Args:
-            data: Thread Update payload.
+            data: The Thread Update payload.
         """
         super().__init__(data)
         self.data: Mapping[str, Any] = data
 
 
 class RawThreadDeleteEvent(_RawThreadEvent):
-    """Payload of ``on_raw_thread_delete``.
+    """The payload of `on_raw_thread_delete`, from a Thread Delete event.
+
+    It also fires for each cached thread of a deleted channel, since Fluxer
+    doesn't send a Thread Delete for those. `on_thread_delete` fires as well
+    when the thread was cached.
 
     Attributes:
-        thread_id: The deleted thread's ID.
-        thread_type: The thread's channel type.
-        guild_id: The thread's guild.
-        parent_id: The thread's parent channel.
-        thread: The cached thread, or None when it was not cached.
-        raw_data: Original payload; excluded from repr.
+        thread_id: The ID of the deleted thread.
+        thread_type: The thread's channel type as a raw integer, or `None`
+            when the payload omits it.
+        guild_id: The ID of the thread's guild, or `None` when the payload
+            omits it.
+        parent_id: The ID of the thread's parent channel, or `None` when the
+            payload omits it.
+        thread: The deleted thread from the cache, or `None` when it wasn't
+            cached.
+        raw_data: The Thread Delete payload.
     """
 
     @classmethod
@@ -269,20 +318,27 @@ class RawThreadDeleteEvent(_RawThreadEvent):
 
 
 class RawThreadMembersUpdate:
-    """Payload of ``on_raw_thread_member_remove``.
+    """The payload of `on_raw_thread_member_remove`, from Thread Members Update.
+
+    It fires once for each removed user other than the current user, with the
+    same payload each time; `on_thread_member_remove` fires as well when the
+    thread member was cached. Only sent for threads in the cache.
 
     Attributes:
-        thread_id: The thread whose members changed.
-        guild_id: The thread's guild.
-        member_count: The thread member count, capped at 50 by Fluxer.
-        data: The Thread Members Update payload.
+        thread_id: The ID of the thread whose members changed.
+        guild_id: The ID of the thread's guild, or `None` when the payload
+            omits it.
+        member_count: The number of thread members after the change, capped at
+            50 by Fluxer. `None` when the payload omits it.
+        data: The Thread Members Update payload, with its `added_members` and
+            `removed_member_ids` lists.
     """
 
     def __init__(self, data: Mapping[str, Any]) -> None:
-        """Parse a Thread Members Update payload.
+        """Build the payload from a Thread Members Update event.
 
         Args:
-            data: Thread Members Update payload.
+            data: The Thread Members Update payload.
         """
         self.thread_id: int = int(data["id"])
         self.guild_id: int | None = _maybe_int(data.get("guild_id"))

@@ -1,7 +1,8 @@
-"""Asynchronous transport and existing resource operations for Fluxer.
+"""The low-level HTTP client for the Fluxer REST API.
 
-Requests use instance discovery or an explicit REST override. The transport
-preserves response variants, credential scope and rate-limit retry information.
+Holds `HTTPClient`, which sends one request per method and returns the decoded
+JSON, plus the `Route` and `RateLimiter` helpers it uses. Most code should use
+the model methods instead.
 """
 
 from __future__ import annotations
@@ -38,7 +39,9 @@ from .fluxer_models import (
 
 __all__ = ("HTTPClient", "Route", "RateLimiter", "DEFAULT_API_URL")
 log = logging.getLogger(__name__)
-DEFAULT_API_URL = "https://api.fluxer.app/v1"
+# The official instance's REST base. Clients discover it from
+# https://fluxer.com/.well-known/fluxer instead of using this constant.
+DEFAULT_API_URL = "https://fluxer.com/api/v1"
 
 if TYPE_CHECKING:
     from .state import ConnectionState
@@ -83,6 +86,10 @@ def _archived_page_params(before: str | None, limit: int) -> dict[str, Any]:
     if before is not None:
         params["before"] = before
     return params
+
+
+def _thread_params(thread_id: int | str | None) -> dict[str, Any] | None:
+    return {"thread_id": str(thread_id)} if thread_id is not None else None
 
 
 def _payload_value(value: Any) -> Any:
@@ -137,27 +144,28 @@ def _multipart(
 
 
 class Route:
-    """Describe one REST operation and its resource-specific rate bucket.
+    """One REST request target and its rate limit bucket.
 
     Attributes:
-        method: HTTP method used for this operation.
-        path: Unformatted operation path, suitable for safe diagnostics.
-        base_url: Explicit service base, or None for the owning client's base.
-        params: Raw path values, encoded once when constructing the URL.
-        url: Resolved request URL; capability URLs must be kept secret.
-        bucket: Rate-limit identity including resource parameters.
+        method: The upper-case HTTP method, such as `GET`.
+        path: The path template, such as `/channels/{channel_id}`. Safe to log.
+        base_url: The API base to send to, or `None` to use the client's.
+        params: The path parameter values, as strings.
+        url: The full request URL. It can contain a webhook token, so don't log it.
+        bucket: The rate limit key: the method, the path template and any
+            `channel_id`, `guild_id` or `webhook_id` value.
     """
 
     def __init__(
         self, method: str, path: str, base_url: str | None = None, **params: Any
     ) -> None:
-        """Describe a route without discovering or contacting an instance.
+        """Build a route. This doesn't contact the API.
 
         Args:
-            method: HTTP operation name.
-            path: Path template containing named placeholders.
-            base_url: Already-versioned override; omitted routes use their client.
-            **params: Values for the path placeholders.
+            method: The HTTP method.
+            path: The path template with `{name}` placeholders.
+            base_url: An already-versioned API base that overrides the client's.
+            **params: Values for the path placeholders. They are URL-encoded.
         """
         self.method: str = method.upper()
         self.path: str = path
@@ -173,19 +181,15 @@ class Route:
 
 
 class RateLimiter:
-    """Resource-scoped request serialization and server-directed denial deadlines.
+    """Per-bucket request locking and rate limit waits for `HTTPClient`.
 
-    Attributes:
-        acquire: Await a resource allowance and retain ownership until release.
-        release: Record response metadata and release the current task allowance.
+    Requests in the same bucket run one at a time. After a 429 the bucket (or every
+    bucket, for a global limit) waits until the server's `retry_after` has passed.
+    Buckets are merged once Fluxer reports the same `X-RateLimit-Bucket` for them.
     """
 
     def __init__(self) -> None:
-        """Initialize empty per-resource deadlines and the global deadline.
-
-        Note:
-            Further behaviour is defined by the methods on this instance.
-        """
+        """Create a rate limiter with no buckets or waits."""
         self._locks: dict[str, asyncio.Lock] = {}
         self._reset_times: dict[str, float] = {}
         self._global_until = 0.0
@@ -199,13 +203,12 @@ class RateLimiter:
         )
 
     async def acquire(self, bucket: str) -> None:
-        """Acquire a resource allowance, releasing ownership on cancellation.
+        """Wait for a bucket's lock and any rate limit wait on it.
+
+        If the wait is cancelled, the lock is released again.
 
         Args:
-            bucket: Operation and resource identity from Route.
-
-        Returns:
-            None.
+            bucket: The `Route.bucket` of the request.
         """
         while True:
             lock = self._get_lock(bucket)
@@ -236,18 +239,13 @@ class RateLimiter:
             raise
 
     def release(self, bucket: str, headers: Mapping[str, str]) -> None:
-        """Record response bucket metadata and release only this task's lock.
+        """Record the response's bucket hash and release the bucket's lock.
+
+        Does nothing unless the current task holds the lock.
 
         Args:
-            bucket: Previously acquired resource identity.
-            headers: Case-insensitive HTTP response metadata.
-
-        Note:
-            Reset-After describes full refill, not the next admitted request.
-            Denial delays are recorded separately from these informational headers.
-
-        Returns:
-            None.
+            bucket: The `Route.bucket` passed to `acquire()`.
+            headers: The response headers, read for `X-RateLimit-Bucket`.
         """
         if (
             self._owners.get(bucket) is not asyncio.current_task()
@@ -283,13 +281,12 @@ class RateLimiter:
             self._held.pop(bucket).release()
 
     def set_global(self, retry_after: float) -> None:
-        """Extend the global denial deadline without shortening another denial.
+        """Make every bucket wait, after a global rate limit.
+
+        An existing longer wait is kept.
 
         Args:
-            retry_after: Fractional seconds until another request is admitted.
-
-        Returns:
-            None.
+            retry_after: Seconds to wait before the next request.
         """
         self._global_until = max(
             self._global_until, asyncio.get_running_loop().time() + retry_after
@@ -304,23 +301,36 @@ class RateLimiter:
 
 
 class HTTPClient:
-    """Consume an existing bot or user token through the Fluxer HTTP API.
+    """A low-level client for the Fluxer REST API.
+
+    Most users should use the model methods (`Guild`, `Channel`, `Message` and so on)
+    instead; they call this client for you. Use it directly only for a route those
+    don't cover.
+
+    Each method sends one request and returns the decoded JSON body as plain dicts
+    and lists, or `None` for an empty response. No models are built. Requests wait
+    out rate limits and retry 429 and 5xx responses up to `max_retries` times.
 
     Example:
-        async with HTTPClient(token, instance_url="https://example.com") as http:
+        ```python
+        async with HTTPClient(token) as http:
             user = await http.get_current_user()
             print(user["username"])
+        ```
 
     Note:
-        Retried mutations cannot guarantee exactly-once execution. User-session
-        global rate limits revoke the token and are never automatically retried.
+        A retried request that changes something may run twice. A global rate limit
+        on a user session revokes the token; it is not retried and every later
+        request raises `Unauthorized`.
 
     Attributes:
-        token: Caller-supplied credential, which must not be logged.
-        is_bot: Whether to apply the Bot authorization prefix.
-        api_url: Already-versioned REST override, or the base resolved after discovery.
-        max_retries: Maximum retries after the initial attempt.
-        retry_forever: Whether replayable transient failures have no retry ceiling.
+        token: The bot or user token. Don't log it.
+        is_bot: Whether to send the token as `Bot <token>`.
+        api_url: The versioned API base URL. `None` until instance discovery runs,
+            unless you passed `api_url`.
+        max_retries: How many times to retry a failed request after the first try.
+        retry_forever: Whether to retry 5xx, 429 and connection failures with no
+            limit.
     """
 
     _state: ConnectionState | None = None
@@ -335,15 +345,19 @@ class HTTPClient:
         max_retries: int = 4,
         retry_forever: bool = False,
     ) -> None:
-        """Configure transport without opening a session.
+        """Configure the client. No connection is opened until the first request.
 
         Args:
-            token: Raw bot token or bare user session token.
-            is_bot: Apply the bot credential scheme when true.
-            api_url: Already-versioned REST override.
-            instance_url: Origin publishing unauthenticated Fluxer discovery.
-            max_retries: Retries permitted after the first attempt.
-            retry_forever: Retry replayable transient failures indefinitely.
+            token: The bot token, or a user session token.
+            is_bot: Whether `token` is a bot token.
+            api_url: An already-versioned API base URL to use instead of discovery.
+            instance_url: The instance origin to run discovery against. Defaults to
+                the official instance.
+            max_retries: How many times to retry a failed request.
+            retry_forever: Whether to retry failed requests with no limit.
+
+        Raises:
+            ValueError: `max_retries` is negative.
         """
         if max_retries < 0:
             raise ValueError("max_retries must be nonnegative")
@@ -367,7 +381,7 @@ class HTTPClient:
     ) -> Any:
         """Resolve an edit's mention policy.
 
-        As in discord.py, the client default only applies when the text changes.
+        Like the equivalent, the client default only applies when the text changes.
         """
         previous = (
             None if isinstance(content, UnsetType) else self._default_allowed_mentions()
@@ -387,21 +401,18 @@ class HTTPClient:
         return self._session
 
     async def close(self) -> None:
-        """Close the owned HTTP session.
+        """Close the underlying HTTP session.
 
-        Repeated calls are safe, including after a failed initialization.
-
-        Returns:
-            None.
+        Safe to call more than once.
         """
         if self._session and (not self._session.closed):
             await self._session.close()
 
     async def __aenter__(self) -> HTTPClient:
-        """Initialize discovery and return this transport.
+        """Open the session, run instance discovery and return this client.
 
         Returns:
-            The initialized HTTP client.
+            This client.
         """
         try:
             await self._ensure_session()
@@ -411,13 +422,10 @@ class HTTPClient:
         return self
 
     async def __aexit__(self, *args: Any) -> None:
-        """Release this transport's session when leaving an async context.
+        """Close the session when leaving the `async with` block.
 
         Args:
-            *args: Exception context supplied by the async context manager.
-
-        Returns:
-            None.
+            *args: The exception info passed by `async with`.
         """
         await self.close()
 
@@ -427,31 +435,42 @@ class HTTPClient:
         *,
         json: Any = None,
         data: aiohttp.FormData | Callable[[], aiohttp.FormData] | None = None,
-        params: dict[str, Any] | None = None,
+        params: Mapping[str, Any] | list[tuple[str, Any]] | None = None,
         reason: str | None = None,
         headers: Mapping[str, str] | None = None,
         max_retries: int | None = None,
         retry_forever: bool | None = None,
     ) -> Any:
-        """Execute a route, preserving JSON, empty and text response variants.
+        """Send a request and return the decoded response.
+
+        Adds the `Authorization` header (except for webhook token routes), waits out
+        rate limits, and retries 429 and 5xx responses and connection failures. A
+        multipart body passed as a `FormData` object can't be replayed, so it is never
+        retried; pass a factory to allow retries.
 
         Args:
-            route: Operation and resource identity.
-            json: JSON body; explicit null members are preserved.
-            data: Multipart body or a factory returning a fresh body for each attempt.
-            params: Query parameters.
-            reason: Audit reason for an operation supporting that header.
-            headers: Operation-specific headers, excluding Authorization.
-            max_retries: Override the client's retry ceiling.
-            retry_forever: Override indefinite retries for replayable requests.
+            route: The route to call.
+            json: The JSON body. `None` values inside it are sent as `null`.
+            data: A multipart body, or a function that builds a fresh one per attempt.
+            params: Query string parameters.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+            headers: Extra headers. Don't pass `Authorization`.
+            max_retries: Overrides the client's `max_retries` for this request.
+            retry_forever: Overrides the client's `retry_forever` for this request.
 
         Returns:
-            Parsed JSON, a plain-text response, or None for an empty success.
+            The decoded JSON body, the text of a non-JSON body, or `None` for an empty
+            response.
 
         Raises:
-            HTTPException: The operation failed or its retry budget was exhausted.
-            Unauthorized: A previous global denial revoked the user session.
-            ValueError: A successful response claimed JSON but contained invalid JSON.
+            Unauthorized: The token is invalid, or a global rate limit revoked this user
+                session earlier.
+            Forbidden: The token lacks permission for the route.
+            NotFound: The route's resource doesn't exist.
+            RateLimited: Still rate limited after all retries.
+            HTTPException: Any other failed response or connection error.
+            ValueError: `headers` contains `Authorization`, `max_retries` is negative,
+                or a JSON response body is invalid.
         """
         capability = "token" in route.params
         if self._invalidated and (not capability):
@@ -529,6 +548,7 @@ class HTTPClient:
                         retry_after=retry_delay,
                         global_limit=body.get("global", False),
                         raw_data=body,
+                        request_id=response.headers.get("X-Request-ID"),
                     )
                     last_error = error
                     if response.status == 429:
@@ -609,17 +629,18 @@ class HTTPClient:
                 log.debug("Done sleeping for the rate limit. Retrying %s", route.bucket)
 
     async def get_gateway(self) -> dict[str, Any]:
-        """Resolve a Gateway URL for the configured credential kind.
+        """Get the gateway URL to connect to.
 
-        Bot clients use the authenticated bot Gateway metadata route. User
-        clients use the Gateway URL published by instance discovery.
+        Bots call `GET /gateway/bot`. User accounts use the gateway URL from instance
+        discovery and make no extra request.
 
         Returns:
-            A mapping containing url, plus any bot session-start metadata.
+            A dict with `url`; for bots, also the session start limits from `GET
+            /gateway/bot`.
 
         Raises:
-            RuntimeError: A user client has no discovered Gateway service.
-            HTTPException: Bot metadata retrieval fails.
+            HTTPException: The request failed.
+            RuntimeError: Instance discovery found no gateway for a user account.
         """
         if self.is_bot:
             return await self.get_gateway_bot()
@@ -627,29 +648,45 @@ class HTTPClient:
         return {"url": self._endpoints.base("gateway")}
 
     async def get_gateway_bot(self) -> dict[str, Any]:
-        """GET /gateway/bot — get gateway URL + sharding info.
+        """Get the bot gateway URL and session start limits.
+
+        Calls `GET /gateway/bot`.
 
         Returns:
-            The requested gateway bot.
+            The raw gateway payload.
+
+        Raises:
+            HTTPException: The request failed.
         """
         return await self.request(self._route("GET", "/gateway/bot"))
 
     async def get_current_user(self) -> dict[str, Any]:
-        """GET /users/@me.
+        """Get the account that owns the token.
+
+        Calls `GET /users/@me`.
 
         Returns:
-            The requested current user.
+            The raw user payload.
+
+        Raises:
+            HTTPException: The request failed.
         """
         return await self.request(self._route("GET", "/users/@me"))
 
     async def get_user(self, user_id: int | str) -> dict[str, Any]:
-        """GET /users/{user_id}.
+        """Get a user.
+
+        Calls `GET /users/{user_id}`.
 
         Args:
-            user_id: Identity of the user used by this operation.
+            user_id: The user ID.
 
         Returns:
-            The requested user.
+            The raw user payload.
+
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/users/{user_id}", user_id=user_id)
@@ -658,81 +695,158 @@ class HTTPClient:
     async def get_user_profile(
         self, user_id: int | str, *, guild_id: int | str | None = None
     ) -> dict[str, Any]:
-        """GET /users/{user_id}/profile — Get a user's full profile.
+        """Get a user's full profile, such as bio, pronouns and banner.
 
-        This returns additional profile information like bio, pronouns, banner, etc.
-        that is not included in the basic user object.
+        Calls `GET /users/{user_id}/profile`.
 
         Args:
-            user_id: The user ID to fetch
-            guild_id: Optional guild ID for guild-specific profile data
+            user_id: The user ID.
+            guild_id: A guild to include the user's guild profile from.
 
         Returns:
-            Profile object containing:
-            - user: Basic user object
-            - user_profile: Profile data (bio, pronouns, banner, etc.)
-            - premium_type, premium_since, premium_lifetime_sequence
+            The raw profile payload, with `user` and `user_profile`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route("GET", "/users/{user_id}/profile", user_id=user_id)
         params = {"guild_id": str(guild_id)} if guild_id else None
         return await self.request(route, params=params)
 
     async def create_dm(self, user_id: int | str) -> dict[str, Any]:
-        """POST /users/@me/channels — Open a DM channel with a user.
+        """Open a DM channel with a user, or get the existing one.
+
+        Calls `POST /users/@me/channels`.
 
         Args:
-            user_id: The ID of the user to open a DM with.
+            user_id: The user to message.
 
         Returns:
-            Channel object for the DM channel.
+            The raw DM channel payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("POST", "/users/@me/channels"),
             json={"recipient_id": str(user_id)},
         )
 
-    async def get_current_user_guilds(self) -> list[dict[str, Any]]:
-        """GET /users/@me/guilds - get guilds the current user is in.
+    async def refresh_attachment_urls(
+        self, attachment_urls: list[str]
+    ) -> dict[str, Any]:
+        """Get freshly signed copies of attachment URLs.
 
-        Returns:
-            The requested current user guilds.
-        """
-        return await self.request(self._route("GET", "/users/@me/guilds"))
-
-    async def get_channel(self, channel_id: int | str) -> dict[str, Any]:
-        """GET /channels/{channel_id}.
+        Calls `POST /attachments/refresh-urls`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            attachment_urls: 1 to 50 attachment URLs.
 
         Returns:
-            The requested channel.
+            A raw payload whose `refreshed_urls` list holds one `original` and
+            `refreshed` pair per URL, in request order.
+
+        Raises:
+            HTTPException: The request failed.
+        """
+        return await self.request(
+            self._route("POST", "/attachments/refresh-urls"),
+            json={"attachment_urls": list(attachment_urls)},
+        )
+
+    async def get_current_user_guilds(
+        self,
+        *,
+        before: int | str | None = None,
+        after: int | str | None = None,
+        limit: int | None = None,
+        with_counts: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        """List the guilds the current account is in, in ascending ID order.
+
+        Calls `GET /users/@me/guilds`.
+
+        Args:
+            before: Only return guilds with a lower ID.
+            after: Only return guilds with a higher ID.
+            limit: The maximum number of guilds, 1 to 200. Fluxer defaults to 200.
+            with_counts: Whether to include approximate member and online counts.
+
+        Returns:
+            A list of raw guild payloads.
+
+        Raises:
+            HTTPException: The request failed.
+        """
+        params: dict[str, Any] = {}
+        if before is not None:
+            params["before"] = str(before)
+        if after is not None:
+            params["after"] = str(after)
+        if limit is not None:
+            params["limit"] = limit
+        if with_counts is not None:
+            params["with_counts"] = "true" if with_counts else "false"
+        return await self.request(
+            self._route("GET", "/users/@me/guilds"), params=params or None
+        )
+
+    async def get_channel(self, channel_id: int | str) -> dict[str, Any]:
+        """Get a channel.
+
+        Calls `GET /channels/{channel_id}`.
+
+        Args:
+            channel_id: The channel ID.
+
+        Returns:
+            The raw channel payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/channels/{channel_id}", channel_id=channel_id)
         )
 
     async def trigger_typing(self, channel_id: int | str) -> None:
-        """Send a typing notification to the selected channel.
+        """Show the typing indicator in a channel.
+
+        Calls `POST /channels/{channel_id}/typing`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The channel ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("POST", "/channels/{channel_id}/typing", channel_id=channel_id)
         )
 
     async def get_channel_invites(self, channel_id: int | str) -> list[dict[str, Any]]:
-        """GET /channels/{channel_id}/invites.
+        """List a channel's invites.
+
+        Calls `GET /channels/{channel_id}/invites`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The channel ID.
 
         Returns:
-            The requested channel invites.
+            A list of raw invite payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/channels/{channel_id}/invites", channel_id=channel_id)
@@ -741,14 +855,21 @@ class HTTPClient:
     async def create_channel_invite(
         self, channel_id: int | str, **payload: Any
     ) -> dict[str, Any]:
-        """POST /channels/{channel_id}/invites.
+        """Create an invite to a channel.
+
+        Calls `POST /channels/{channel_id}/invites`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            channel_id: The channel ID.
+            **payload: Body fields: `max_age`, `max_uses`, `temporary` and `unique`.
 
         Returns:
-            The result of this operation.
+            The raw invite payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route(
@@ -774,27 +895,34 @@ class HTTPClient:
         tts: bool | None = None,
         mention_author: bool | None = None,
     ) -> dict[str, Any]:
-        """POST /channels/{channel_id}/messages.
+        """Send a message to a channel.
+
+        Calls `POST /channels/{channel_id}/messages`. With `files` the request is sent
+        as multipart form data.
 
         Args:
-            channel_id: The channel to send the message to
-            content: The message content
-            embed: Single embed object (optional)
-            embeds: List of embed objects (Embed or dict)
-            files: List of file objects to attach
-            message_reference: Reference to another message for replies
-                Example: {"message_id": "123456789", "channel_id": "987654321"}
-            allowed_mentions: Controls which mentions trigger notifications;
-                an ``AllowedMentions`` is merged over the client default.
-            flags: Bit mask governing the object's documented flags.
-            nonce: Caller-selected correlation value echoed by the operation when supported.
-            favorite_meme_id: Identity of the favorite meme used by this operation.
-            sticker_ids: IDs of the sticker resources selected by this operation.
-            tts: Whether the message requests text-to-speech playback.
-            mention_author: Overrides ``replied_user`` of the mention policy.
+            channel_id: The channel ID.
+            content: The message text.
+            embed: A single embed; replaces `embeds` when given.
+            embeds: Embeds, as `Embed` objects or dicts.
+            files: Files to upload, as `File.to_dict()` dicts.
+            message_reference: The message to reply to or forward, as a dict or an
+                object with `to_dict()`.
+            allowed_mentions: The mention policy, merged over the client default.
+            flags: The message flags bitfield.
+            nonce: A client value Fluxer echoes back on the created message.
+            favorite_meme_id: A saved meme of the current user to attach.
+            sticker_ids: The IDs of stickers to send, at most 3.
+            tts: Whether to send the message as text-to-speech.
+            mention_author: Whether a reply pings its author; overrides `replied_user`.
 
         Returns:
-            The result of this operation.
+            The raw message payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "POST", "/channels/{channel_id}/messages", channel_id=channel_id
@@ -838,14 +966,21 @@ class HTTPClient:
     async def get_message(
         self, channel_id: int | str, message_id: int | str
     ) -> dict[str, Any]:
-        """GET /channels/{channel_id}/messages/{message_id} - Fetch a single message.
+        """Get a message.
+
+        Calls `GET /channels/{channel_id}/messages/{message_id}`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            message_id: Identity of the message used by this operation.
+            channel_id: The channel ID.
+            message_id: The message ID.
 
         Returns:
-            The requested message.
+            The raw message payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "GET",
@@ -864,17 +999,25 @@ class HTTPClient:
         after: int | str | None = None,
         around: int | str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /channels/{channel_id}/messages.
+        """Get one page of a channel's message history.
+
+        Calls `GET /channels/{channel_id}/messages`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            limit: Maximum entries in the requested page; the route's documented bounds apply.
-            before: Exclusive upper cursor for this operation's page.
-            after: Exclusive lower message-ID cursor for the requested page.
-            around: Message ID around which to centre the requested history page.
+            channel_id: The channel ID.
+            limit: The number of messages, 1 to 100.
+            before: Only return messages before this message ID.
+            after: Only return messages after this message ID.
+            around: Return messages around this message ID.
 
         Returns:
-            The requested messages.
+            A list of raw message payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `limit` is outside 1 to 100.
         """
         if not 1 <= limit <= 100:
             raise ValueError(
@@ -904,20 +1047,31 @@ class HTTPClient:
         attachments: list[dict[str, Any]] | None = None,
         message_snapshots: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """PATCH /channels/{channel_id}/messages/{message_id}.
+        """Edit a message.
+
+        Calls `PATCH /channels/{channel_id}/messages/{message_id}`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            message_id: Identity of the message used by this operation.
-            content: Message text. On edits, omission preserves the text and None clears it.
-            embeds: Rich embeds in display order; an empty list removes them on an edit.
-            allowed_mentions: Mention policy, including explicit empty selections and false flags.
-            flags: Bit mask governing the object's documented flags.
-            attachments: Attachment metadata; an edit retains only the supplied attachment IDs.
-            message_snapshots: Received forward snapshots; snapshots cannot be edited through message mutation.
+            channel_id: The channel ID.
+            message_id: The message ID.
+            content: The new message text. Leave it out to keep the text, or pass `None`
+                to clear it.
+            embeds: The new embeds. An empty list removes all embeds.
+            allowed_mentions: The mention policy. The client default only applies when
+                `content` changes.
+            flags: The message flags bitfield.
+            attachments: The attachments to keep, as attachment dicts. Ones left out are
+                removed.
+            message_snapshots: Must be `None`; forwarded snapshots can't be edited.
 
         Returns:
-            The result of this operation.
+            The raw updated message payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `message_snapshots` was given.
         """
         route = self._route(
             "PATCH",
@@ -944,14 +1098,18 @@ class HTTPClient:
     async def delete_message(
         self, channel_id: int | str, message_id: int | str
     ) -> None:
-        """DELETE /channels/{channel_id}/messages/{message_id}.
+        """Delete a message.
+
+        Calls `DELETE /channels/{channel_id}/messages/{message_id}`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            message_id: Identity of the message used by this operation.
+            channel_id: The channel ID.
+            message_id: The message ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "DELETE",
@@ -964,14 +1122,19 @@ class HTTPClient:
     async def delete_messages(
         self, channel_id: int | str, message_ids: list[int | str]
     ) -> None:
-        """POST /channels/{channel_id}/messages/bulk-delete.
+        """Delete several messages in one request.
+
+        Calls `POST /channels/{channel_id}/messages/bulk-delete`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            message_ids: Between 1 and 100 message IDs from one guild channel; no age limit applies.
+            channel_id: The channel ID.
+            message_ids: 1 to 100 message IDs. Fluxer has no age limit on them.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `message_ids` doesn't hold 1 to 100 IDs.
         """
         if not 1 <= len(message_ids) <= 100:
             raise ValueError("Bulk deletion requires between 1 and 100 message IDs")
@@ -1022,59 +1185,60 @@ class HTTPClient:
         sort_order: SearchSortOrder | None = None,
         include_nsfw: bool | None = None,
     ) -> dict[str, Any]:
-        """POST /search/messages - Search indexed Fluxer messages.
+        """Search messages.
 
-        User-token clients may use every documented scope. Bot tokens are
-        restricted to `current`, and `current` searches must provide a guild
-        or channel context. Prefer `Client.search_messages`,
-        `Guild.search_messages`, or `Channel.search_messages` for bot searches.
-        Pagination uses `page`; the API accepts but does not honour `cursor`.
-
-        Raises:
-            ValueError: A bot requested a non-current scope, or a current-scope
-                search has no guild or channel context.
+        Calls `POST /search/messages`. Bots can only use the `current` scope, which
+        needs `context_channel_id` or `context_guild_id`. Paginate with `page`; Fluxer
+        ignores `cursor`. The response is either a result page or an `indexing` body
+        while the index is built; `parse_search_response()` handles both.
 
         Args:
-            scope: Documented search scope; bot credentials support current context only.
-            context_channel_id: Identity of the context channel used by this operation.
-            context_guild_id: Identity of the context guild used by this operation.
-            channel_ids: IDs of the channel resources selected by this operation.
-            channel_id: Identity of the channel used by this operation.
-            hits_per_page: Maximum search hits requested in one result page.
-            page: Page number passed to the search operation.
-            cursor: Opaque search continuation values from the preceding result.
-            min_id: Lower message-ID bound for search results.
-            max_id: Upper message-ID bound for search results.
-            content: Text content sent in the message.
-            contents: Contents used by this operation.
-            exact_phrases: Exact phrases used by this operation.
-            exclude_channel_id: Identity of the exclude channel used by this operation.
-            author_id: Identity of the author used by this operation.
-            exclude_author_id: Identity of the exclude author used by this operation.
-            author_type: Author type used by this operation.
-            exclude_author_type: Author type values excluded from search results.
-            mentions: Mentions used by this operation.
-            exclude_mentions: Mentions values excluded from search results.
-            mention_everyone: Mention everyone used by this operation.
-            pinned: Pinned used by this operation.
-            has: Has used by this operation.
-            exclude_has: Has values excluded from search results.
-            embed_type: Embed type used by this operation.
-            exclude_embed_type: Embed type values excluded from search results.
-            embed_provider: Embed provider used by this operation.
-            exclude_embed_provider: Embed provider values excluded from search results.
-            link_hostname: Link hostname used by this operation.
-            exclude_link_hostname: Link hostname values excluded from search results.
-            attachment_filename: Attachment filename used by this operation.
-            exclude_attachment_filename: Attachment filename values excluded from search results.
-            attachment_extension: Attachment extension used by this operation.
-            exclude_attachment_extension: Attachment extension values excluded from search results.
-            sort_by: Sort by used by this operation.
-            sort_order: Sort order used by this operation.
-            include_nsfw: Whether the search may include mature content accessible to the caller.
+            scope: Where to search. Defaults to `current`.
+            context_channel_id: The channel the `current` scope refers to.
+            context_guild_id: The guild the `current` scope refers to.
+            channel_ids: Only search these channels.
+            channel_id: Only search these channels (the `channel_id` filter).
+            hits_per_page: The page size.
+            page: The page number, starting at 1.
+            cursor: Sent as is; Fluxer doesn't use it for pagination.
+            min_id: Only match messages with a higher ID.
+            max_id: Only match messages with a lower ID.
+            content: Text to search for.
+            contents: Several texts to search for.
+            exact_phrases: Phrases that must appear exactly.
+            exclude_channel_id: Channels to leave out.
+            author_id: Only match messages from these users.
+            exclude_author_id: Leave out messages from these users.
+            author_type: Only match these author kinds: `user`, `bot` or `webhook`.
+            exclude_author_type: Leave out these author kinds.
+            mentions: Only match messages mentioning these users.
+            exclude_mentions: Leave out messages mentioning these users.
+            mention_everyone: Only match messages that do or don't mention everyone.
+            pinned: Only match pinned or unpinned messages.
+            has: Only match messages with this content, such as `image` or `link`.
+            exclude_has: Leave out messages with this content.
+            embed_type: Only match messages with these embed types.
+            exclude_embed_type: Leave out messages with these embed types.
+            embed_provider: Only match embeds from these providers.
+            exclude_embed_provider: Leave out embeds from these providers.
+            link_hostname: Only match links to these hostnames.
+            exclude_link_hostname: Leave out links to these hostnames.
+            attachment_filename: Only match attachments with these filenames.
+            exclude_attachment_filename: Leave out attachments with these filenames.
+            attachment_extension: Only match attachments with these extensions.
+            exclude_attachment_extension: Leave out attachments with these extensions.
+            sort_by: Sort by `timestamp` or `relevance`.
+            sort_order: `asc` or `desc`.
+            include_nsfw: Whether to include NSFW channels the caller can see.
 
         Returns:
-            The result of this operation.
+            The raw search payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            HTTPException: The request failed.
+            ValueError: A bot asked for a scope other than `current`, or a `current`
+                search has no context channel or guild.
         """
         resolved_scope = scope or "current"
         if self.is_bot and resolved_scope != "current":
@@ -1153,15 +1317,23 @@ class HTTPClient:
         limit: int | None = None,
         before: str | None = None,
     ) -> PinPage:
-        """GET /channels/{channel_id}/pins - Get all pinned messages in a channel.
+        """Get one page of a channel's pinned messages.
+
+        Calls `GET /channels/{channel_id}/messages/pins`.
 
         Args:
-            channel_id: The channel ID to get pinned messages from.
-            limit: Maximum entries in the requested page; the route's documented bounds apply.
-            before: ISO8601 pin timestamp bounding this single page.
+            channel_id: The channel ID.
+            limit: The maximum number of pins to return.
+            before: An ISO 8601 pin timestamp; only older pins are returned.
 
         Returns:
-            List of pinned message objects.
+            A raw payload with `items` (each a message and its `pinned_at`) and
+            `has_more`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "GET", "/channels/{channel_id}/messages/pins", channel_id=channel_id
@@ -1174,14 +1346,18 @@ class HTTPClient:
         return await self.request(route, params=params or None)
 
     async def pin_message(self, channel_id: int | str, message_id: int | str) -> None:
-        """PUT /channels/{channel_id}/pins/{message_id} - Pin a message.
+        """Pin a message.
+
+        Calls `PUT /channels/{channel_id}/pins/{message_id}`.
 
         Args:
-            channel_id: The channel ID containing the message.
-            message_id: The message ID to pin.
+            channel_id: The channel ID.
+            message_id: The message ID.
 
-        Returns:
-            None (204 No Content)
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "PUT",
@@ -1192,14 +1368,18 @@ class HTTPClient:
         await self.request(route)
 
     async def unpin_message(self, channel_id: int | str, message_id: int | str) -> None:
-        """DELETE /channels/{channel_id}/pins/{message_id} - Unpin a message.
+        """Unpin a message.
+
+        Calls `DELETE /channels/{channel_id}/pins/{message_id}`.
 
         Args:
-            channel_id: The channel ID containing the message.
-            message_id: The message ID to unpin.
+            channel_id: The channel ID.
+            message_id: The message ID.
 
-        Returns:
-            None (204 No Content)
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "DELETE",
@@ -1210,14 +1390,18 @@ class HTTPClient:
         await self.request(route)
 
     async def ack_message(self, channel_id: int | str, message_id: int | str) -> None:
-        """POST /channels/{channel_id}/messages/{message_id}/ack.
+        """Mark a channel as read up to a message.
+
+        Calls `POST /channels/{channel_id}/messages/{message_id}/ack`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            message_id: Identity of the message used by this operation.
+            channel_id: The channel ID.
+            message_id: The message ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "POST",
@@ -1228,13 +1412,17 @@ class HTTPClient:
         await self.request(route, json={})
 
     async def ack_pins(self, channel_id: int | str) -> None:
-        """POST /channels/{channel_id}/pins/ack.
+        """Mark a channel's new pins as seen.
+
+        Calls `POST /channels/{channel_id}/pins/ack`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The channel ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "POST", "/channels/{channel_id}/pins/ack", channel_id=channel_id
@@ -1244,62 +1432,87 @@ class HTTPClient:
     async def acknowledge_message(
         self, channel_id: int | str, message_id: int | str
     ) -> None:
-        """Alias for acknowledging a Fluxer message.
+        """Mark a channel as read up to a message. Alias of `ack_message()`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            message_id: Identity of the message used by this operation.
+            channel_id: The channel ID.
+            message_id: The message ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.ack_message(channel_id, message_id)
 
     async def acknowledge_pins(self, channel_id: int | str) -> None:
-        """Alias for acknowledging a channel's pin state.
+        """Mark a channel's new pins as seen. Alias of `ack_pins()`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The channel ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.ack_pins(channel_id)
 
     async def get_guild(self, guild_id: int | str) -> dict[str, Any]:
-        """GET /guilds/{guild_id}.
+        """Get a guild.
+
+        Calls `GET /guilds/{guild_id}`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild.
+            The raw guild payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}", guild_id=guild_id)
         )
 
     async def get_guild_channels(self, guild_id: int | str) -> list[dict[str, Any]]:
-        """GET /guilds/{guild_id}/channels.
+        """List a guild's channels.
+
+        Calls `GET /guilds/{guild_id}/channels`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild channels.
+            A list of raw channel payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/channels", guild_id=guild_id)
         )
 
     async def get_guild_invites(self, guild_id: int | str) -> list[dict[str, Any]]:
-        """GET /guilds/{guild_id}/invites.
+        """List a guild's invites.
+
+        Calls `GET /guilds/{guild_id}/invites`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild invites.
+            A list of raw invite payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/invites", guild_id=guild_id)
@@ -1308,14 +1521,22 @@ class HTTPClient:
     async def get_guild_audit_logs(
         self, guild_id: int | str, **params: Any
     ) -> dict[str, Any]:
-        """GET /guilds/{guild_id}/audit-logs.
+        """Get a guild's audit log.
+
+        Calls `GET /guilds/{guild_id}/audit-logs`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            **params: Path, query, or command parameter values used by this operation.
+            guild_id: The guild ID.
+            **params: Query filters: `limit`, `before`, `after`, `user_id` and
+                `action_type`.
 
         Returns:
-            The requested guild audit logs.
+            The raw audit log payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/audit-logs", guild_id=guild_id),
@@ -1325,14 +1546,21 @@ class HTTPClient:
     async def get_guild_member(
         self, guild_id: int | str, user_id: int | str
     ) -> dict[str, Any]:
-        """GET /guilds/{guild_id}/members/{user_id} — Get a specific guild member.
+        """Get a guild member.
+
+        Calls `GET /guilds/{guild_id}/members/{user_id}`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            user_id: Identity of the user used by this operation.
+            guild_id: The guild ID.
+            user_id: The user ID.
 
         Returns:
-            The requested guild member.
+            The raw member payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route(
@@ -1346,15 +1574,22 @@ class HTTPClient:
     async def get_guild_members(
         self, guild_id: int | str, *, limit: int = 100, after: int | str | None = None
     ) -> list[dict[str, Any]]:
-        """GET /guilds/{guild_id}/members — List guild members.
+        """Get one page of a guild's members, in ascending user ID order.
+
+        Calls `GET /guilds/{guild_id}/members`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            limit: Maximum entries in the requested page; the route's documented bounds apply.
-            after: Exclusive lower message-ID cursor for the requested page.
+            guild_id: The guild ID.
+            limit: The number of members, 1 to 1000.
+            after: Only return members with a higher user ID.
 
         Returns:
-            The requested guild members.
+            A list of raw member payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         params: dict[str, Any] = {"limit": limit}
         if after:
@@ -1367,14 +1602,20 @@ class HTTPClient:
     async def create_guild(
         self, *, name: str, icon: bytes | None = None
     ) -> dict[str, Any]:
-        """POST /guilds — Create a new guild.
+        """Create a guild owned by the current account.
+
+        Calls `POST /guilds`.
 
         Args:
-            name: Guild name (2-100 characters)
-            icon: Icon image data (PNG/JPG/GIF)
+            name: The guild name, 2 to 100 characters.
+            icon: PNG, JPEG or GIF bytes for the icon.
 
         Returns:
-            Guild object
+            The raw guild payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {"name": name}
         if icon:
@@ -1391,14 +1632,20 @@ class HTTPClient:
         return await self.request(self._route("POST", "/guilds"), json=payload)
 
     async def delete_guild(self, guild_id: int | str, **proof: Any) -> None:
-        """Delete an owned guild with caller-supplied sudo verification.
+        """Delete a guild the current account owns.
+
+        Calls `POST /guilds/{guild_id}/delete`. Fluxer requires sudo verification for
+        this.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            **proof: Sudo verification fields accepted by the guild deletion operation.
+            guild_id: The guild ID.
+            **proof: Verification fields: `password`, or `mfa_method` with `mfa_code`,
+                or `webauthn_response` with `webauthn_challenge`.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route("POST", "/guilds/{guild_id}/delete", guild_id=guild_id),
@@ -1413,16 +1660,24 @@ class HTTPClient:
         icon: bytes | None | UnsetType = UNSET,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """PATCH /guilds/{guild_id} — Modify guild settings.
+        """Edit a guild's settings.
+
+        Calls `PATCH /guilds/{guild_id}`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            name: Name to assign or resolve in this operation.
-            icon: Replacement guild icon; omission preserves it and None clears it.
-            **kwargs: Additional options forwarded to the underlying operation.
+            guild_id: The guild ID.
+            name: The new name.
+            icon: PNG or JPEG bytes for a new icon, or `None` to remove it. Leave it out
+                to keep the icon.
+            **kwargs: Other body fields, sent as given.
 
         Returns:
-            The result of this operation.
+            The raw updated guild payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {}
         if name is not None:
@@ -1445,13 +1700,20 @@ class HTTPClient:
         )
 
     async def get_guild_roles(self, guild_id: int | str) -> list[dict[str, Any]]:
-        """GET /guilds/{guild_id}/roles.
+        """List a guild's roles.
+
+        Calls `GET /guilds/{guild_id}/roles`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild roles.
+            A list of raw role payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/roles", guild_id=guild_id)
@@ -1468,19 +1730,27 @@ class HTTPClient:
         mentionable: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/roles — Create a new role.
+        """Create a role.
+
+        Calls `POST /guilds/{guild_id}/roles`. When `hoist` or `mentionable` is true, a
+        second request (`modify_guild_role()`) sets them.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            name: Name to assign or resolve in this operation.
-            permissions: Complete permission bit mask for the requested role operation.
-            color: Packed RGB colour value.
-            hoist: Whether the role is displayed separately in member lists.
-            mentionable: Whether members may mention this role.
-            **kwargs: Additional options forwarded to the underlying operation.
+            guild_id: The guild ID.
+            name: The role name. Defaults to `new role`.
+            permissions: The role's permission bitfield.
+            color: The role colour as an RGB integer. `0` means no colour.
+            hoist: Whether members with the role are listed separately.
+            mentionable: Whether anyone can mention the role.
+            **kwargs: Other body fields, sent as given.
 
         Returns:
-            The result of this operation.
+            The raw role payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {
             "color": color,
@@ -1515,21 +1785,28 @@ class HTTPClient:
         reason: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """PATCH /guilds/{guild_id}/roles/{role_id}.
+        """Edit a role.
+
+        Calls `PATCH /guilds/{guild_id}/roles/{role_id}`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            role_id: Identity of the role used by this operation.
-            name: Name to assign or resolve in this operation.
-            permissions: Complete permission bit mask for the requested role operation.
-            color: Packed RGB colour value.
-            hoist: Whether the role is displayed separately in member lists.
-            mentionable: Whether members may mention this role.
-            reason: Audit-log reason forwarded when the underlying operation supports it.
-            **kwargs: Additional options forwarded to the underlying operation.
+            guild_id: The guild ID.
+            role_id: The role ID.
+            name: The new name.
+            permissions: The new permission bitfield.
+            color: The new colour as an RGB integer.
+            hoist: Whether members with the role are listed separately.
+            mentionable: Whether anyone can mention the role.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+            **kwargs: Other body fields, sent as given.
 
         Returns:
-            The result of this operation.
+            The raw updated role payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {}
         if name is not None:
@@ -1558,15 +1835,19 @@ class HTTPClient:
     async def delete_guild_role(
         self, guild_id: int | str, role_id: int | str, *, reason: str | None = None
     ) -> None:
-        """DELETE /guilds/{guild_id}/roles/{role_id}.
+        """Delete a role.
+
+        Calls `DELETE /guilds/{guild_id}/roles/{role_id}`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            role_id: Identity of the role used by this operation.
-            reason: Audit-log reason forwarded when the underlying operation supports it.
+            guild_id: The guild ID.
+            role_id: The role ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -1586,16 +1867,20 @@ class HTTPClient:
         *,
         reason: str | None = None,
     ) -> None:
-        """PUT /guilds/{guild_id}/members/{user_id}/roles/{role_id} — Add a role to a member.
+        """Give a member a role.
+
+        Calls `PUT /guilds/{guild_id}/members/{user_id}/roles/{role_id}`.
 
         Args:
-            guild_id: Guild ID
-            user_id: User/Member ID
-            role_id: Role ID to add
-            reason: Reason for audit log
+            guild_id: The guild ID.
+            user_id: The user ID.
+            role_id: The role ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None (204 No Content)
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -1616,16 +1901,20 @@ class HTTPClient:
         *,
         reason: str | None = None,
     ) -> None:
-        """DELETE /guilds/{guild_id}/members/{user_id}/roles/{role_id} — Remove a role from a member.
+        """Take a role away from a member.
+
+        Calls `DELETE /guilds/{guild_id}/members/{user_id}/roles/{role_id}`.
 
         Args:
-            guild_id: Guild ID
-            user_id: User/Member ID
-            role_id: Role ID to remove
-            reason: Reason for audit log
+            guild_id: The guild ID.
+            user_id: The user ID.
+            role_id: The role ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None (204 No Content)
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -1641,15 +1930,19 @@ class HTTPClient:
     async def kick_guild_member(
         self, guild_id: int | str, user_id: int | str, *, reason: str | None = None
     ) -> None:
-        """DELETE /guilds/{guild_id}/members/{user_id} — Remove (kick) a member from a guild.
+        """Kick a member from a guild.
+
+        Calls `DELETE /guilds/{guild_id}/members/{user_id}`.
 
         Args:
-            guild_id: Guild ID
-            user_id: User/Member ID to kick
-            reason: Reason for audit log
+            guild_id: The guild ID.
+            user_id: The user ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None (204 No Content)
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -1671,18 +1964,24 @@ class HTTPClient:
         delete_message_seconds: int = 0,
         reason: str | None = None,
     ) -> None:
-        """PUT /guilds/{guild_id}/bans/{user_id} — Ban a member from a guild.
+        """Ban a user from a guild.
+
+        Calls `PUT /guilds/{guild_id}/bans/{user_id}`. Zero values are left out of the
+        request.
 
         Args:
-            guild_id: Guild ID
-            user_id: User/Member ID to ban
-            ban_duration_seconds: Duration of the ban in seconds (0 for permanent, or a valid temporary duration)
-            delete_message_days: Number of days to delete messages for (0-7, deprecated)
-            delete_message_seconds: Number of seconds to delete messages for (0-604800)
-            reason: Reason for audit log
+            guild_id: The guild ID.
+            user_id: The user ID.
+            ban_duration_seconds: How long a temporary ban lasts. `0` is permanent.
+            delete_message_days: Days of the user's messages to delete, 0 to 7.
+            delete_message_seconds: Seconds of the user's messages to delete, 0 to
+                604800.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None (204 No Content)
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {}
         if ban_duration_seconds > 0:
@@ -1705,15 +2004,19 @@ class HTTPClient:
     async def unban_guild_member(
         self, guild_id: int | str, user_id: int | str, *, reason: str | None = None
     ) -> None:
-        """DELETE /guilds/{guild_id}/bans/{user_id} — Unban a user from a guild.
+        """Lift a user's ban.
+
+        Calls `DELETE /guilds/{guild_id}/bans/{user_id}`.
 
         Args:
-            guild_id: Guild ID
-            user_id: User ID to unban
-            reason: Reason for audit log
+            guild_id: The guild ID.
+            user_id: The user ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None (204 No Content)
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -1733,16 +2036,23 @@ class HTTPClient:
         until: str | None = None,
         reason: str | None = None,
     ) -> dict[str, Any]:
-        """PATCH /guilds/{guild_id}/members/{user_id} — Timeout (or remove timeout from) a member.
+        """Time out a member, or end their timeout.
+
+        Calls `PATCH /guilds/{guild_id}/members/{user_id}`.
 
         Args:
-            guild_id: Guild ID
-            user_id: User/Member ID to timeout
-            until: ISO 8601 timestamp for when timeout expires (None to remove timeout)
-            reason: Reason for audit log
+            guild_id: The guild ID.
+            user_id: The user ID.
+            until: When the timeout ends, as an ISO 8601 string, or `None` to end it.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
         Returns:
-            Updated member object
+            The raw updated member payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {"communication_disabled_until": until}
         return await self.request(
@@ -1770,22 +2080,31 @@ class HTTPClient:
         reason: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """PATCH /guilds/{guild_id}/members/{user_id} — Modify a guild member.
+        """Edit a guild member.
+
+        Calls `PATCH /guilds/{guild_id}/members/{user_id}`.
 
         Args:
-            guild_id: Guild ID
-            user_id: User/Member ID to modify
-            nick: New nickname (None to remove)
-            roles: List of role IDs to set (replaces all roles)
-            mute: Whether to mute in voice channels
-            deaf: Whether to deafen in voice channels
-            channel_id: Voice channel to move member to
-            communication_disabled_until: Timeout timestamp (ISO 8601)
-            reason: Reason for audit log
-            **kwargs: Additional options forwarded to the underlying operation.
+            guild_id: The guild ID.
+            user_id: The user ID.
+            nick: The new nickname, or `None` to remove it.
+            roles: The member's complete new role list.
+            mute: Whether to server-mute the member in voice.
+            deaf: Whether to server-deafen the member in voice.
+            channel_id: The voice channel to move the member to, or `None` to disconnect
+                them.
+            communication_disabled_until: When a timeout ends, as an ISO 8601 string, or
+                `None` to end it.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+            **kwargs: Other body fields, sent as given.
 
         Returns:
-            Updated member object
+            The raw updated member payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {}
         if not isinstance(nick, UnsetType):
@@ -1824,27 +2143,39 @@ class HTTPClient:
         position: int | None = None,
         parent_id: int | str | None = None,
         nsfw: bool = False,
+        reason: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/channels — Create a channel.
+        """Create a guild channel.
+
+        Calls `POST /guilds/{guild_id}/channels`.
 
         Args:
-            guild_id: Guild to create channel in
-            name: Channel name
-            type: Guild channel variant: 0 text, 2 voice, 4 category, or 998 link.
-            topic: Channel topic (text channels)
-            bitrate: Bitrate (voice channels)
-            user_limit: User limit (voice channels)
-            position: Unsupported compatibility argument; use the existing bulk reposition operation.
-            parent_id: Parent category ID
-            nsfw: Whether the channel is NSFW
-            **kwargs: Additional options forwarded to the underlying operation.
+            guild_id: The guild ID.
+            name: The channel name.
+            type: The channel type: 0 text, 2 voice, 4 category, 5 announcement, 15
+                forum, 16 media or 998 link.
+            topic: The channel topic.
+            bitrate: The voice bitrate.
+            user_limit: The voice user limit.
+            position: Not supported; must be `None`. Reorder channels separately.
+            parent_id: The category to put the channel in.
+            nsfw: Whether the channel is NSFW.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+            **kwargs: Other body fields, sent as given.
 
         Returns:
-            Channel object
+            The raw channel payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `type` isn't a guild channel type, a category was given a
+                parent, or `position` was given.
         """
-        if type not in (0, 2, 4, 998):
-            raise ValueError("Guild channel type must be 0, 2, 4, or 998")
+        if type not in (0, 2, 4, 5, 15, 16, 998):
+            raise ValueError("Guild channel type must be 0, 2, 4, 5, 15, 16 or 998")
         if type == 4 and parent_id is not None:
             raise ValueError("A category cannot have a parent")
         payload: dict[str, Any] = {"name": name, "type": type, "nsfw": nsfw}
@@ -1864,6 +2195,7 @@ class HTTPClient:
         return await self.request(
             self._route("POST", "/guilds/{guild_id}/channels", guild_id=guild_id),
             json=payload,
+            reason=reason,
             headers=_PERMISSION_FEATURE_HEADERS,
         )
 
@@ -1880,33 +2212,41 @@ class HTTPClient:
         reason: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """PATCH /channels/{channel_id}.
+        """Edit a channel or thread.
 
-        Thread fields (``archived``, ``locked``, ``invitable``,
-        ``auto_archive_duration``) and the ``default_*`` thread settings pass
-        through ``kwargs``.
+        Calls `PATCH /channels/{channel_id}`. Pass thread fields (`archived`, `locked`,
+        `invitable`, `auto_archive_duration`) and the `default_*` thread settings
+        through `kwargs`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            name: Name to assign or resolve in this operation.
-            type: Type used by this operation.
-            topic: Topic used by this operation.
-            position: Position used by this operation.
-            parent_id: Identity of the parent used by this operation.
-            nsfw: Nsfw used by this operation.
-            reason: Audit log reason.
-            **kwargs: Additional options forwarded to the underlying operation.
+            channel_id: The channel ID.
+            name: The new name.
+            type: The new type. Only text (0) and announcement (5) can switch.
+            topic: The new topic, or `None` to clear it.
+            position: Not supported; must be `None`. Reorder channels separately.
+            parent_id: The new category, or `None` to remove it from one.
+            nsfw: Whether the channel is NSFW.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+            **kwargs: Other body fields, sent as given.
 
         Returns:
-            The result of this operation.
+            The raw updated channel payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `type` isn't 0 or 5, or `position` was given.
         """
         payload: dict[str, Any] = {}
         if not isinstance(name, UnsetType):
             payload["name"] = name
         if type is not None:
-            raise ValueError(
-                "The type field is not supported by this channel operation"
-            )
+            if int(type) not in (0, 5):
+                raise ValueError(
+                    "Only text (0) and announcement (5) channels can change type"
+                )
+            payload["type"] = int(type)
         if not isinstance(topic, UnsetType):
             payload["topic"] = topic
         if position is not None:
@@ -1928,14 +2268,18 @@ class HTTPClient:
     async def delete_channel(
         self, channel_id: int | str, *, reason: str | None = None
     ) -> None:
-        """DELETE /channels/{channel_id}.
+        """Delete a channel or thread.
+
+        Calls `DELETE /channels/{channel_id}`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            reason: Audit log reason.
+            channel_id: The channel ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route("DELETE", "/channels/{channel_id}", channel_id=channel_id),
@@ -1952,21 +2296,23 @@ class HTTPClient:
         deny: int | str | None | UnsetType = UNSET,
         type: int = 0,
     ) -> None:
-        """PUT /channels/{channel_id}/permissions/{overwrite_id} — Edit channel permission overwrites.
+        """Create or replace a channel permission overwrite.
+
+        Calls `PUT /channels/{channel_id}/permissions/{overwrite_id}`.
 
         Args:
-            channel_id: Channel ID
-            overwrite_id: Role or member ID.
-            allow: Allowed permission mask, with null or omission treated as zero.
-            deny: Denied permission mask, with null or omission treated as zero.
-            type: Zero for a role or one for a member.
-
-        Returns:
-            None.
+            channel_id: The channel ID.
+            overwrite_id: The role or member ID the overwrite applies to.
+            allow: The allowed permission bitfield. `None` or omitted means 0.
+            deny: The denied permission bitfield. `None` or omitted means 0.
+            type: `0` for a role overwrite, `1` for a member overwrite.
 
         Raises:
-            TypeError: A mask or overwrite type has an unsupported type.
-            ValueError: A mask or overwrite type is outside the documented range.
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            TypeError: `type`, `allow` or `deny` isn't an integer.
+            ValueError: `type` isn't 0 or 1, or a bitfield is negative or too big.
         """
         if isinstance(type, bool) or not isinstance(type, int):
             raise TypeError("Overwrite type must be an integer")
@@ -2012,14 +2358,19 @@ class HTTPClient:
         channel_id: int | str,
         overwrite_id: int | str,
     ) -> None:
-        """Delete one guild-channel permission overwrite idempotently.
+        """Remove a channel permission overwrite.
+
+        Calls `DELETE /channels/{channel_id}/permissions/{overwrite_id}`. Removing an
+        overwrite that doesn't exist succeeds.
 
         Args:
-            channel_id: Channel containing the overwrite.
-            overwrite_id: Role or member ID targeted by the overwrite.
+            channel_id: The channel ID.
+            overwrite_id: The role or member ID the overwrite applies to.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -2041,23 +2392,30 @@ class HTTPClient:
         rate_limit_per_user: int | None | UnsetType = UNSET,
         reason: str | None = None,
     ) -> dict[str, Any]:
-        """POST /channels/{channel_id}/messages/{message_id}/threads.
+        """Start a thread from a message.
 
-        Starts a public thread (or an announcement thread in an announcement
-        channel) whose ID is the source message's ID.
+        Calls `POST /channels/{channel_id}/messages/{message_id}/threads`. Creates a
+        public thread, or an announcement thread in an announcement channel. The thread
+        gets the message's ID.
 
         Args:
-            channel_id: Text or announcement channel holding the message.
-            message_id: Message to start the thread from.
-            name: Thread name, 1 to 100 characters.
-            auto_archive_duration: Minutes of inactivity before archiving; one of
-                60, 1440, 4320 or 10080. Fluxer defaults to 4320.
-            rate_limit_per_user: Slowmode in seconds (0-21600); defaults to the
-                parent's.
-            reason: Audit log reason.
+            channel_id: The text or announcement channel holding the message.
+            message_id: The message to start the thread from.
+            name: The thread name, 1 to 100 characters.
+            auto_archive_duration: Minutes of inactivity before the thread archives: 60,
+                1440, 4320 or 10080. Fluxer defaults to 4320.
+            rate_limit_per_user: Slowmode in seconds, 0 to 21600. Defaults to the parent
+                channel's.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
         Returns:
-            The created thread channel object.
+            The raw thread channel payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: An argument is outside the range above.
         """
         payload = _thread_fields(name, auto_archive_duration, rate_limit_per_user)
         return await self.request(
@@ -2083,21 +2441,29 @@ class HTTPClient:
         rate_limit_per_user: int | None | UnsetType = UNSET,
         reason: str | None = None,
     ) -> dict[str, Any]:
-        """POST /channels/{channel_id}/threads for a text or announcement parent.
+        """Start a thread in a text or announcement channel.
+
+        Calls `POST /channels/{channel_id}/threads`.
 
         Args:
-            channel_id: Text or announcement channel to start the thread in.
-            name: Thread name, 1 to 100 characters.
-            type: Thread channel type (10, 11 or 12); required by Fluxer.
-            auto_archive_duration: Minutes of inactivity before archiving; one of
-                60, 1440, 4320 or 10080. Fluxer defaults to 4320.
-            invitable: Whether non-moderators can add members; private threads only.
-            rate_limit_per_user: Slowmode in seconds (0-21600); defaults to the
-                parent's.
-            reason: Audit log reason.
+            channel_id: The channel ID.
+            name: The thread name, 1 to 100 characters.
+            type: The thread channel type (10, 11 or 12).
+            auto_archive_duration: Minutes of inactivity before the thread archives: 60,
+                1440, 4320 or 10080. Fluxer defaults to 4320.
+            invitable: Whether non-moderators can add members. Private threads only.
+            rate_limit_per_user: Slowmode in seconds, 0 to 21600. Defaults to the parent
+                channel's.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
         Returns:
-            The created thread channel object.
+            The raw thread channel payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: An argument is outside the range above.
         """
         payload = _thread_fields(name, auto_archive_duration, rate_limit_per_user)
         payload["type"] = int(type)
@@ -2112,14 +2478,442 @@ class HTTPClient:
             headers=_THREADS_HEADERS,
         )
 
-    async def join_thread(self, channel_id: int | str) -> None:
-        """PUT /channels/{channel_id}/thread-members/@me.
+    async def start_forum_post(
+        self,
+        channel_id: int | str,
+        *,
+        name: str,
+        content: str | None = None,
+        embeds: list[Any] | None = None,
+        files: list[Any] | None = None,
+        sticker_ids: list[int | str] | None = None,
+        allowed_mentions: Any | None = None,
+        flags: int | None = None,
+        applied_tags: list[int | str] | None = None,
+        auto_archive_duration: int | UnsetType = UNSET,
+        rate_limit_per_user: int | None | UnsetType = UNSET,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a post in a forum or media channel.
+
+        Calls `POST /channels/{channel_id}/threads`. With `files` the request is sent as
+        multipart form data.
 
         Args:
-            channel_id: Thread to join.
+            channel_id: The forum or media channel.
+            name: The post title, 1 to 100 characters.
+            content: The text of the first message.
+            embeds: Embeds of the first message, as `Embed` objects or dicts.
+            files: Files to upload, as `File.to_dict()` dicts.
+            sticker_ids: Stickers for the first message, at most 3.
+            allowed_mentions: The mention policy, merged over the client default.
+            flags: Message flags for the first message.
+            applied_tags: Forum tag IDs to apply, at most 5.
+            auto_archive_duration: Minutes of inactivity before the thread archives: 60,
+                1440, 4320 or 10080. Fluxer defaults to 4320.
+            rate_limit_per_user: Slowmode in seconds, 0 to 21600. Defaults to the
+                channel's `default_thread_rate_limit_per_user`.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
         Returns:
-            None.
+            The raw thread payload, with the first message under `message`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: An argument is outside the range above.
+        """
+        payload = _thread_fields(name, auto_archive_duration, rate_limit_per_user)
+        message: dict[str, Any] = {}
+        if content is not None:
+            message["content"] = content
+        if embeds is not None:
+            message["embeds"] = [_payload_value(e) for e in embeds]
+        if sticker_ids is not None:
+            message["sticker_ids"] = [str(sticker_id) for sticker_id in sticker_ids]
+        if flags is not None:
+            message["flags"] = flags
+        mentions = _resolve_allowed_mentions(
+            UNSET if allowed_mentions is None else allowed_mentions,
+            self._default_allowed_mentions(),
+        )
+        if not isinstance(mentions, UnsetType):
+            message["allowed_mentions"] = mentions
+        if files:
+            message["attachments"] = [
+                {
+                    "id": i,
+                    "filename": item["filename"],
+                    **(
+                        {"description": item["description"]}
+                        if item.get("description") is not None
+                        else {}
+                    ),
+                }
+                for i, item in enumerate(files)
+            ]
+        payload["message"] = message
+        if applied_tags is not None:
+            payload["applied_tags"] = [str(tag) for tag in applied_tags]
+        route = self._route(
+            "POST", "/channels/{channel_id}/threads", channel_id=channel_id
+        )
+        if files:
+            encoded = json_mod.dumps(payload)
+            parts = [(item["filename"], bytes(item["data"])) for item in files]
+
+            def build() -> aiohttp.FormData:
+                form = aiohttp.FormData()
+                form.add_field("payload_json", encoded, content_type="application/json")
+                for i, (filename, data) in enumerate(parts):
+                    form.add_field(f"files[{i}]", data, filename=filename)
+                return form
+
+            return await self.request(
+                route, data=build, reason=reason, headers=_THREADS_HEADERS
+            )
+        return await self.request(
+            route, json=payload, reason=reason, headers=_THREADS_HEADERS
+        )
+
+    async def create_forum_tag(
+        self,
+        channel_id: int | str,
+        tag: dict[str, Any],
+        *,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Add a tag to a forum or media channel.
+
+        Calls `POST /channels/{channel_id}/tags`.
+
+        Args:
+            channel_id: The forum or media channel.
+            tag: The tag: `name` and optionally `moderated`, `emoji_id` and
+                `emoji_name`. Any `id` key is dropped.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+
+        Returns:
+            The raw updated channel payload, with its `available_tags`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+        """
+        body = {key: value for key, value in tag.items() if key != "id"}
+        return await self.request(
+            self._route("POST", "/channels/{channel_id}/tags", channel_id=channel_id),
+            json=body,
+            reason=reason,
+            headers=_THREADS_HEADERS,
+        )
+
+    async def modify_forum_tag(
+        self,
+        channel_id: int | str,
+        tag_id: int | str,
+        tag: dict[str, Any],
+        *,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Replace a forum tag.
+
+        Calls `PUT /channels/{channel_id}/tags/{tag_id}`. Fields left out of `tag` are
+        reset, not kept.
+
+        Args:
+            channel_id: The forum or media channel.
+            tag_id: The forum tag ID.
+            tag: The tag: `name` and optionally `moderated`, `emoji_id` and
+                `emoji_name`. Any `id` key is dropped.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+
+        Returns:
+            The raw updated channel payload, with its `available_tags`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+        """
+        body = {key: value for key, value in tag.items() if key != "id"}
+        return await self.request(
+            self._route(
+                "PUT",
+                "/channels/{channel_id}/tags/{tag_id}",
+                channel_id=channel_id,
+                tag_id=tag_id,
+            ),
+            json=body,
+            reason=reason,
+            headers=_THREADS_HEADERS,
+        )
+
+    async def delete_forum_tag(
+        self,
+        channel_id: int | str,
+        tag_id: int | str,
+        *,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove a forum tag.
+
+        Calls `DELETE /channels/{channel_id}/tags/{tag_id}`.
+
+        Args:
+            channel_id: The forum or media channel.
+            tag_id: The forum tag ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+
+        Returns:
+            The raw updated channel payload, with its `available_tags`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+        """
+        return await self.request(
+            self._route(
+                "DELETE",
+                "/channels/{channel_id}/tags/{tag_id}",
+                channel_id=channel_id,
+                tag_id=tag_id,
+            ),
+            reason=reason,
+            headers=_THREADS_HEADERS,
+        )
+
+    async def crosspost_message(
+        self, channel_id: int | str, message_id: int | str
+    ) -> dict[str, Any]:
+        """Publish an announcement channel message to the channels that follow it.
+
+        Calls `POST /channels/{channel_id}/messages/{message_id}/crosspost`.
+
+        Args:
+            channel_id: The announcement channel.
+            message_id: The message ID.
+
+        Returns:
+            The raw message payload, now with the `CROSSPOSTED` flag.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+        """
+        return await self.request(
+            self._route(
+                "POST",
+                "/channels/{channel_id}/messages/{message_id}/crosspost",
+                channel_id=channel_id,
+                message_id=message_id,
+            )
+        )
+
+    async def get_crosspost_source(
+        self, channel_id: int | str, message_id: int | str
+    ) -> dict[str, Any]:
+        """Get where a published message copy came from.
+
+        Calls `GET /channels/{channel_id}/messages/{message_id}/crosspost-source`.
+
+        Args:
+            channel_id: The channel holding the copy.
+            message_id: A message with the `IS_CROSSPOST` flag, or a
+                `CHANNEL_FOLLOW_ADD` message.
+
+        Returns:
+            The raw crosspost source payload, including the source `guild`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+        """
+        return await self.request(
+            self._route(
+                "GET",
+                "/channels/{channel_id}/messages/{message_id}/crosspost-source",
+                channel_id=channel_id,
+                message_id=message_id,
+            )
+        )
+
+    async def follow_channel(
+        self,
+        channel_id: int | str,
+        webhook_channel_id: int | str,
+        *,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Follow an announcement channel into another channel.
+
+        Calls `POST /channels/{channel_id}/followers`.
+
+        Args:
+            channel_id: The announcement channel to follow.
+            webhook_channel_id: The guild text channel that receives the posts.
+            reason: The audit log reason, recorded in the following guild.
+
+        Returns:
+            A raw payload with `channel_id` and the created `webhook_id`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+        """
+        return await self.request(
+            self._route(
+                "POST", "/channels/{channel_id}/followers", channel_id=channel_id
+            ),
+            json={"webhook_channel_id": str(webhook_channel_id)},
+            reason=reason,
+        )
+
+    async def get_channel_follower_stats(self, channel_id: int | str) -> dict[str, Any]:
+        """Get how many channels and guilds follow an announcement channel.
+
+        Calls `GET /channels/{channel_id}/follower-stats`.
+
+        Args:
+            channel_id: The channel ID.
+
+        Returns:
+            A raw payload with `channel_count` and `guild_count`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+        """
+        return await self.request(
+            self._route(
+                "GET", "/channels/{channel_id}/follower-stats", channel_id=channel_id
+            )
+        )
+
+    async def search_threads(
+        self,
+        channel_id: int | str,
+        *,
+        name: str | None = None,
+        tag_ids: list[int | str] | None = None,
+        tag_setting: str | None = None,
+        archived: bool | None = None,
+        sort_by: str | None = None,
+        sort_order: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        max_id: int | str | None = None,
+        min_id: int | str | None = None,
+    ) -> dict[str, Any]:
+        """Search a channel's threads or forum posts.
+
+        Calls `GET /channels/{channel_id}/threads/search`.
+
+        Args:
+            channel_id: The channel ID.
+            name: Text to match in thread names, at most 100 characters.
+            tag_ids: Forum tag IDs to filter by, at most 20.
+            tag_setting: `match_some` or `match_all`. Defaults to the channel's setting.
+            archived: `True` for only archived threads, `False` for only active.
+            sort_by: `last_message_time`, `archive_time`, `relevance` or
+                `creation_time`.
+            sort_order: `asc` or `desc`.
+            limit: Threads per page, 1 to 25.
+            offset: Threads to skip, 0 to 9975.
+            max_id: Only return threads with a lower ID.
+            min_id: Only return threads with a higher ID.
+
+        Returns:
+            The raw search payload, or a `SEARCH_INDEX_NOT_READY` body (status 202)
+            while the guild's thread index is built.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `limit` is outside 1 to 25.
+        """
+        params: list[tuple[str, Any]] = []
+        if name is not None:
+            params.append(("name", name))
+        for tag in tag_ids or ():
+            params.append(("tag", str(tag)))
+        if tag_setting is not None:
+            params.append(("tag_setting", tag_setting))
+        if archived is not None:
+            params.append(("archived", "true" if archived else "false"))
+        if sort_by is not None:
+            params.append(("sort_by", sort_by))
+        if sort_order is not None:
+            params.append(("sort_order", sort_order))
+        if limit is not None:
+            if not 1 <= limit <= 25:
+                raise ValueError("Thread search returns 1 to 25 threads per page")
+            params.append(("limit", limit))
+        if offset is not None:
+            params.append(("offset", offset))
+        if max_id is not None:
+            params.append(("max_id", str(max_id)))
+        if min_id is not None:
+            params.append(("min_id", str(min_id)))
+        return await self.request(
+            self._route(
+                "GET", "/channels/{channel_id}/threads/search", channel_id=channel_id
+            ),
+            params=params or None,
+            headers=_THREADS_HEADERS,
+        )
+
+    async def get_forum_post_data(
+        self, channel_id: int | str, thread_ids: list[int | str]
+    ) -> dict[str, Any]:
+        """Get the owner and first message of several forum posts.
+
+        Calls `POST /channels/{channel_id}/post-data`.
+
+        Args:
+            channel_id: The forum or media channel.
+            thread_ids: 1 to 100 post IDs.
+
+        Returns:
+            A raw payload whose `threads` maps each post ID to its `owner` and
+            `first_message`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `thread_ids` doesn't hold 1 to 100 IDs.
+        """
+        if not 1 <= len(thread_ids) <= 100:
+            raise ValueError("Post data takes 1 to 100 post IDs")
+        return await self.request(
+            self._route(
+                "POST", "/channels/{channel_id}/post-data", channel_id=channel_id
+            ),
+            json={"thread_ids": [str(item) for item in thread_ids]},
+            headers=_THREADS_HEADERS,
+        )
+
+    async def join_thread(self, channel_id: int | str) -> None:
+        """Join a thread.
+
+        Calls `PUT /channels/{channel_id}/thread-members/@me`.
+
+        Args:
+            channel_id: The thread ID.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -2131,13 +2925,17 @@ class HTTPClient:
         )
 
     async def leave_thread(self, channel_id: int | str) -> None:
-        """DELETE /channels/{channel_id}/thread-members/@me.
+        """Leave a thread.
+
+        Calls `DELETE /channels/{channel_id}/thread-members/@me`.
 
         Args:
-            channel_id: Thread to leave.
+            channel_id: The thread ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -2151,14 +2949,18 @@ class HTTPClient:
     async def add_thread_member(
         self, channel_id: int | str, user_id: int | str
     ) -> None:
-        """PUT /channels/{channel_id}/thread-members/{user_id}.
+        """Add a user to a thread.
+
+        Calls `PUT /channels/{channel_id}/thread-members/{user_id}`.
 
         Args:
-            channel_id: Thread to add the user to.
-            user_id: User to add.
+            channel_id: The thread ID.
+            user_id: The user ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -2173,14 +2975,18 @@ class HTTPClient:
     async def remove_thread_member(
         self, channel_id: int | str, user_id: int | str
     ) -> None:
-        """DELETE /channels/{channel_id}/thread-members/{user_id}.
+        """Remove a user from a thread.
+
+        Calls `DELETE /channels/{channel_id}/thread-members/{user_id}`.
 
         Args:
-            channel_id: Thread to remove the user from.
-            user_id: User to remove.
+            channel_id: The thread ID.
+            user_id: The user ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -2199,15 +3005,22 @@ class HTTPClient:
         *,
         with_member: bool = False,
     ) -> dict[str, Any]:
-        """GET /channels/{channel_id}/thread-members/{user_id}; bots only.
+        """Get one member of a thread. Bots only.
+
+        Calls `GET /channels/{channel_id}/thread-members/{user_id}`.
 
         Args:
-            channel_id: Thread to read.
-            user_id: User whose membership to fetch.
+            channel_id: The thread ID.
+            user_id: The user ID.
             with_member: Whether to include the guild member object.
 
         Returns:
-            The thread member object.
+            The raw thread member payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route(
@@ -2228,16 +3041,24 @@ class HTTPClient:
         after: int | str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """GET /channels/{channel_id}/thread-members; bots only.
+        """Get one page of a thread's members, in ascending user ID order. Bots only.
+
+        Calls `GET /channels/{channel_id}/thread-members`.
 
         Args:
-            channel_id: Thread to read.
+            channel_id: The thread ID.
             with_member: Whether to include each guild member object.
-            after: Return members with a user ID above this one.
-            limit: Page size, 1 to 100.
+            after: Only return members with a higher user ID.
+            limit: Members per page, 1 to 100.
 
         Returns:
-            Thread member objects in ascending user ID order.
+            A list of raw thread member payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `limit` is outside 1 to 100.
         """
         if not 1 <= limit <= 100:
             raise ValueError("Thread member lists accept a page of 1 to 100 members")
@@ -2255,13 +3076,20 @@ class HTTPClient:
         )
 
     async def get_active_threads(self, guild_id: int | str) -> dict[str, Any]:
-        """GET /guilds/{guild_id}/threads/active; bots only.
+        """List a guild's active threads, newest first. Bots only.
+
+        Calls `GET /guilds/{guild_id}/threads/active`.
 
         Args:
-            guild_id: Guild to list.
+            guild_id: The guild ID.
 
         Returns:
-            ``{"threads": [...], "members": [...]}``, newest thread first.
+            A raw payload with `threads` and the bot's thread `members`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/threads/active", guild_id=guild_id),
@@ -2275,15 +3103,24 @@ class HTTPClient:
         before: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """GET /channels/{channel_id}/threads/archived/public.
+        """Get one page of a channel's archived public threads, latest archived first.
+
+        Calls `GET /channels/{channel_id}/threads/archived/public`.
 
         Args:
-            channel_id: Parent channel.
-            before: ISO8601 archive timestamp; returns threads archived before it.
-            limit: Page size, 2 to 100.
+            channel_id: The parent channel.
+            before: An ISO 8601 archive timestamp; only threads archived before it are
+                returned.
+            limit: Threads per page, 2 to 100.
 
         Returns:
-            ``{"threads", "members", "has_more"}``, most recently archived first.
+            A raw payload with `threads`, `members` and `has_more`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `limit` is outside 2 to 100.
         """
         return await self.request(
             self._route(
@@ -2302,15 +3139,25 @@ class HTTPClient:
         before: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """GET /channels/{channel_id}/threads/archived/private; moderators only.
+        """Get one page of a channel's archived private threads, latest archived first.
+
+        Calls `GET /channels/{channel_id}/threads/archived/private`. Needs permission to
+        manage threads.
 
         Args:
-            channel_id: Parent channel.
-            before: ISO8601 archive timestamp; returns threads archived before it.
-            limit: Page size, 2 to 100.
+            channel_id: The parent channel.
+            before: An ISO 8601 archive timestamp; only threads archived before it are
+                returned.
+            limit: Threads per page, 2 to 100.
 
         Returns:
-            ``{"threads", "members", "has_more"}``, most recently archived first.
+            A raw payload with `threads`, `members` and `has_more`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `limit` is outside 2 to 100.
         """
         return await self.request(
             self._route(
@@ -2329,15 +3176,24 @@ class HTTPClient:
         before: int | str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """GET /channels/{channel_id}/users/@me/threads/archived/private.
+        """Get one page of archived private threads the current account joined.
+
+        Calls `GET /channels/{channel_id}/users/@me/threads/archived/private`. Newest
+        thread first.
 
         Args:
-            channel_id: Parent channel.
-            before: Thread ID; returns joined threads with a lower ID.
-            limit: Page size, 2 to 100.
+            channel_id: The parent channel.
+            before: Only return threads with a lower ID.
+            limit: Threads per page, 2 to 100.
 
         Returns:
-            ``{"threads", "members", "has_more"}``, newest thread first.
+            A raw payload with `threads`, `members` and `has_more`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `limit` is outside 2 to 100.
         """
         return await self.request(
             self._route(
@@ -2359,16 +3215,23 @@ class HTTPClient:
         banner: bytes | None | UnsetType = UNSET,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """PATCH /users/@me — Modify the current user's profile.
+        """Edit the current account.
+
+        Calls `PATCH /users/@me`.
 
         Args:
-            username: New username
-            avatar: Avatar image data (PNG/JPG/GIF)
-            banner: Banner image data (PNG/JPG/GIF)
-            **kwargs: Additional options forwarded to the underlying operation.
+            username: The new username.
+            avatar: PNG, JPEG or GIF bytes for a new avatar, or `None` to remove it.
+                Leave it out to keep it.
+            banner: PNG, JPEG or GIF bytes for a new banner, or `None` to remove it.
+                Leave it out to keep it.
+            **kwargs: Other body fields, sent as given.
 
         Returns:
-            Updated user object
+            The raw updated user payload.
+
+        Raises:
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {}
         if username is not None:
@@ -2405,13 +3268,20 @@ class HTTPClient:
         return await self.request(self._route("PATCH", "/users/@me"), json=payload)
 
     async def get_guild_emojis(self, guild_id: int | str) -> list[dict[str, Any]]:
-        """GET /guilds/{guild_id}/emojis — Get all emojis for a guild.
+        """List a guild's custom emojis.
 
-        Returns:
-            List of emoji objects
+        Calls `GET /guilds/{guild_id}/emojis`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
+
+        Returns:
+            A list of raw emoji payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/emojis", guild_id=guild_id)
@@ -2420,14 +3290,22 @@ class HTTPClient:
     async def get_guild_emoji(
         self, guild_id: int | str, emoji_id: int | str
     ) -> dict[str, Any]:
-        """Select an expression from the documented guild list.
+        """Get one custom emoji of a guild.
+
+        Fluxer has no single-emoji route, so this lists the guild's emojis with
+        `get_guild_emojis()` and picks the match.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            emoji_id: Identity of the emoji used by this operation.
+            guild_id: The guild ID.
+            emoji_id: The emoji ID.
 
         Returns:
-            The requested guild emoji.
+            The raw emoji payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: The guild or the emoji doesn't exist.
+            HTTPException: The request failed.
         """
         for item in await self.get_guild_emojis(guild_id):
             if str(item["id"]) == str(emoji_id):
@@ -2443,17 +3321,25 @@ class HTTPClient:
         roles: list[int | str] | None = None,
         reason: str | None = None,
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/emojis — Create a new emoji.
+        """Create a custom emoji.
+
+        Calls `POST /guilds/{guild_id}/emojis`.
 
         Args:
-            guild_id: Guild ID
-            name: Emoji name
-            image: Image data (PNG/JPG/GIF)
-            roles: Compatibility argument; nonempty role restrictions are unsupported and rejected.
-            reason: Reason for creation (audit log)
+            guild_id: The guild ID.
+            name: The emoji name.
+            image: PNG, JPEG or GIF bytes.
+            roles: Must be empty; Fluxer has no role-restricted emojis.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
         Returns:
-            Emoji object
+            The raw emoji payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `roles` isn't empty.
         """
         image_data = base64.b64encode(image).decode("ascii")
         if image.startswith(b"\x89PNG"):
@@ -2479,15 +3365,19 @@ class HTTPClient:
     async def delete_guild_emoji(
         self, guild_id: int | str, emoji_id: int | str, *, reason: str | None = None
     ) -> None:
-        """DELETE /guilds/{guild_id}/emojis/{emoji_id} — Delete an emoji.
+        """Delete a custom emoji.
+
+        Calls `DELETE /guilds/{guild_id}/emojis/{emoji_id}`.
 
         Args:
-            guild_id: Guild ID
-            emoji_id: Emoji ID
-            reason: Reason for deletion (audit log)
+            guild_id: The guild ID.
+            emoji_id: The emoji ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -2500,13 +3390,20 @@ class HTTPClient:
         )
 
     async def get_guild_stickers(self, guild_id: int | str) -> list[dict[str, Any]]:
-        """GET /guilds/{guild_id}/stickers — Get all stickers for a guild.
+        """List a guild's stickers.
 
-        Returns:
-            List of emoji objects
+        Calls `GET /guilds/{guild_id}/stickers`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
+
+        Returns:
+            A list of raw sticker payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/stickers", guild_id=guild_id)
@@ -2515,14 +3412,22 @@ class HTTPClient:
     async def get_guild_sticker(
         self, guild_id: int | str, sticker_id: int | str
     ) -> dict[str, Any]:
-        """Select an expression from the documented guild list.
+        """Get one sticker of a guild.
+
+        Fluxer has no single-sticker route, so this lists the guild's stickers with
+        `get_guild_stickers()` and picks the match.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            sticker_id: Identity of the sticker used by this operation.
+            guild_id: The guild ID.
+            sticker_id: The sticker ID.
 
         Returns:
-            The requested guild sticker.
+            The raw sticker payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: The guild or the sticker doesn't exist.
+            HTTPException: The request failed.
         """
         for item in await self.get_guild_stickers(guild_id):
             if str(item["id"]) == str(sticker_id):
@@ -2540,19 +3445,27 @@ class HTTPClient:
         description: str | None = None,
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/stickers — Create a new sticker.
+        """Create a sticker.
+
+        Calls `POST /guilds/{guild_id}/stickers`.
 
         Args:
-            guild_id: Guild ID
-            name: Sticker name
-            image: Image data (PNG/JPG/GIF)
-            roles: Compatibility argument; nonempty role restrictions are unsupported and rejected.
-            reason: Reason for creation (audit log)
-            description: Descriptive text associated with this object.
-            tags: Tags used by this operation.
+            guild_id: The guild ID.
+            name: The sticker name.
+            image: PNG, JPEG or GIF bytes.
+            roles: Must be empty; Fluxer has no role-restricted stickers.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
+            description: The sticker description.
+            tags: Search tags for the sticker.
 
         Returns:
-            Sticker object
+            The raw sticker payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `roles` isn't empty.
         """
         image_data = base64.b64encode(image).decode("ascii")
         if image.startswith(b"\x89PNG"):
@@ -2580,15 +3493,19 @@ class HTTPClient:
     async def delete_guild_sticker(
         self, guild_id: int | str, sticker_id: int | str, *, reason: str | None = None
     ) -> None:
-        """DELETE /guilds/{guild_id}/stickers/{sticker_id} — Delete an sticker.
+        """Delete a sticker.
+
+        Calls `DELETE /guilds/{guild_id}/stickers/{sticker_id}`.
 
         Args:
-            guild_id: Guild ID
-            sticker_id: Sticker ID
-            reason: Reason for deletion (audit log)
+            guild_id: The guild ID.
+            sticker_id: The sticker ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -2601,13 +3518,20 @@ class HTTPClient:
         )
 
     async def get_guild_discovery_status(self, guild_id: int | str) -> dict[str, Any]:
-        """GET /guilds/{guild_id}/discovery.
+        """Get a guild's discovery eligibility and application.
+
+        Calls `GET /guilds/{guild_id}/discovery`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild discovery status.
+            The raw discovery status payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/discovery", guild_id=guild_id)
@@ -2616,14 +3540,22 @@ class HTTPClient:
     async def apply_for_guild_discovery(
         self, guild_id: int | str, **payload: Any
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/discovery.
+        """Apply for a guild to be listed in discovery.
+
+        Calls `POST /guilds/{guild_id}/discovery`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            guild_id: The guild ID.
+            **payload: Body fields: `description`, `category_type`, `primary_language`
+                and `custom_tags` (at most 10).
 
         Returns:
-            The result of this operation.
+            The raw discovery application payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("POST", "/guilds/{guild_id}/discovery", guild_id=guild_id),
@@ -2633,14 +3565,22 @@ class HTTPClient:
     async def edit_guild_discovery_application(
         self, guild_id: int | str, **payload: Any
     ) -> dict[str, Any]:
-        """PATCH /guilds/{guild_id}/discovery.
+        """Edit a guild's discovery application.
+
+        Calls `PATCH /guilds/{guild_id}/discovery`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            guild_id: The guild ID.
+            **payload: Body fields: `description`, `category_type`, `primary_language`
+                and `custom_tags` (at most 10).
 
         Returns:
-            The result of this operation.
+            The raw discovery application payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("PATCH", "/guilds/{guild_id}/discovery", guild_id=guild_id),
@@ -2650,65 +3590,92 @@ class HTTPClient:
     async def apply_for_discovery(
         self, guild_id: int | str, **payload: Any
     ) -> dict[str, Any]:
-        """Alias for applying a guild to Fluxer discovery.
+        """Apply for discovery. Alias of `apply_for_guild_discovery()`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            guild_id: The guild ID.
+            **payload: Body fields: `description`, `category_type`, `primary_language`
+                and `custom_tags` (at most 10).
 
         Returns:
-            The result of this operation.
+            The raw discovery application payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.apply_for_guild_discovery(guild_id, **payload)
 
     async def edit_discovery_application(
         self, guild_id: int | str, **payload: Any
     ) -> dict[str, Any]:
-        """Alias for editing a guild discovery application.
+        """Edit a discovery application. Alias of `edit_guild_discovery_application()`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            guild_id: The guild ID.
+            **payload: Body fields: `description`, `category_type`, `primary_language`
+                and `custom_tags` (at most 10).
 
         Returns:
-            The result of this operation.
+            The raw discovery application payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.edit_guild_discovery_application(guild_id, **payload)
 
     async def withdraw_discovery_application(self, guild_id: int | str) -> None:
-        """DELETE /guilds/{guild_id}/discovery.
+        """Withdraw a guild's discovery application or listing.
+
+        Calls `DELETE /guilds/{guild_id}/discovery`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route("DELETE", "/guilds/{guild_id}/discovery", guild_id=guild_id)
         )
 
     async def join_discovery_guild(self, guild_id: int | str) -> None:
-        """POST /discovery/guilds/{guild_id}/join.
+        """Join a guild listed in discovery.
+
+        Calls `POST /discovery/guilds/{guild_id}/join`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
-        Returns:
-            The result of this operation.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("POST", "/discovery/guilds/{guild_id}/join", guild_id=guild_id)
         )
 
     async def get_guild_vanity_url(self, guild_id: int | str) -> dict[str, Any]:
-        """GET /guilds/{guild_id}/vanity-url.
+        """Get a guild's vanity invite.
+
+        Calls `GET /guilds/{guild_id}/vanity-url`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild vanity url.
+            A raw payload with `code` and `uses`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/vanity-url", guild_id=guild_id)
@@ -2717,14 +3684,21 @@ class HTTPClient:
     async def update_guild_vanity_url(
         self, guild_id: int | str, code: str
     ) -> dict[str, Any]:
-        """PATCH /guilds/{guild_id}/vanity-url.
+        """Set a guild's vanity invite code.
+
+        Calls `PATCH /guilds/{guild_id}/vanity-url`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            code: Stable server error code or invite identifier for this operation.
+            guild_id: The guild ID.
+            code: The new code: 2 to 32 letters, digits and hyphens.
 
         Returns:
-            The result of this operation.
+            A raw payload with the new `code`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("PATCH", "/guilds/{guild_id}/vanity-url", guild_id=guild_id),
@@ -2734,15 +3708,22 @@ class HTTPClient:
     async def transfer_guild_ownership(
         self, guild_id: int | str, new_owner_id: int | str, **payload: Any
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/transfer-ownership.
+        """Give guild ownership to another member.
+
+        Calls `POST /guilds/{guild_id}/transfer-ownership`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            new_owner_id: Identity of the new owner used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            guild_id: The guild ID.
+            new_owner_id: The member who becomes owner.
+            **payload: Other body fields, such as `password`.
 
         Returns:
-            The result of this operation.
+            The raw guild payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload["new_owner_id"] = str(new_owner_id)
         return await self.request(
@@ -2755,14 +3736,21 @@ class HTTPClient:
     async def bulk_create_guild_emojis(
         self, guild_id: int | str, emojis: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/emojis/bulk.
+        """Create up to 50 custom emojis in one request.
+
+        Calls `POST /guilds/{guild_id}/emojis/bulk`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            emojis: Emojis used by this operation.
+            guild_id: The guild ID.
+            emojis: The emoji objects to create, 1 to 50.
 
         Returns:
-            The result of this operation.
+            A raw payload with `success` and `failed` lists.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("POST", "/guilds/{guild_id}/emojis/bulk", guild_id=guild_id),
@@ -2772,14 +3760,21 @@ class HTTPClient:
     async def bulk_create_guild_stickers(
         self, guild_id: int | str, stickers: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/stickers/bulk.
+        """Create up to 50 stickers in one request.
+
+        Calls `POST /guilds/{guild_id}/stickers/bulk`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            stickers: Stickers used by this operation.
+            guild_id: The guild ID.
+            stickers: The sticker objects to create, 1 to 50.
 
         Returns:
-            The result of this operation.
+            A raw payload with `success` and `failed` lists.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("POST", "/guilds/{guild_id}/stickers/bulk", guild_id=guild_id),
@@ -2789,14 +3784,21 @@ class HTTPClient:
     async def clone_guild_emoji(
         self, guild_id: int | str, **payload: Any
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/emojis/clone.
+        """Copy a custom emoji from another guild into this one.
+
+        Calls `POST /guilds/{guild_id}/emojis/clone`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            guild_id: The guild ID.
+            **payload: Body fields, such as `source_emoji_id`.
 
         Returns:
-            The result of this operation.
+            The raw emoji payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("POST", "/guilds/{guild_id}/emojis/clone", guild_id=guild_id),
@@ -2806,14 +3808,21 @@ class HTTPClient:
     async def clone_guild_sticker(
         self, guild_id: int | str, **payload: Any
     ) -> dict[str, Any]:
-        """POST /guilds/{guild_id}/stickers/clone.
+        """Copy a sticker from another guild into this one.
+
+        Calls `POST /guilds/{guild_id}/stickers/clone`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            **payload: Operation-specific fields in the documented request shape.
+            guild_id: The guild ID.
+            **payload: Body fields, such as `source_sticker_id`.
 
         Returns:
-            The result of this operation.
+            The raw sticker payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("POST", "/guilds/{guild_id}/stickers/clone", guild_id=guild_id),
@@ -2821,26 +3830,40 @@ class HTTPClient:
         )
 
     async def get_guild_webhooks(self, guild_id: int | str) -> list[dict[str, Any]]:
-        """GET /guilds/{guild_id}/webhooks.
+        """List a guild's webhooks.
+
+        Calls `GET /guilds/{guild_id}/webhooks`.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild webhooks.
+            A list of raw webhook payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/guilds/{guild_id}/webhooks", guild_id=guild_id)
         )
 
     async def get_channel_webhooks(self, channel_id: int | str) -> list[dict[str, Any]]:
-        """GET /channels/{channel_id}/webhooks.
+        """List a channel's webhooks.
+
+        Calls `GET /channels/{channel_id}/webhooks`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The channel ID.
 
         Returns:
-            The requested channel webhooks.
+            A list of raw webhook payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/channels/{channel_id}/webhooks", channel_id=channel_id)
@@ -2849,15 +3872,22 @@ class HTTPClient:
     async def create_webhook(
         self, channel_id: int | str, *, name: str, avatar: str | None = None
     ) -> dict[str, Any]:
-        """POST /channels/{channel_id}/webhooks.
+        """Create a webhook in a channel.
+
+        Calls `POST /channels/{channel_id}/webhooks`.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            name: Name to assign or resolve in this operation.
-            avatar: Replacement avatar; on an edit, omission preserves it and None clears it.
+            channel_id: The channel ID.
+            name: The webhook name.
+            avatar: The avatar as a base64 data URI.
 
         Returns:
-            The result of this operation.
+            The raw webhook payload, including its `token`.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {"name": name}
         if avatar is not None:
@@ -2870,13 +3900,20 @@ class HTTPClient:
         )
 
     async def get_webhook(self, webhook_id: int | str) -> dict[str, Any]:
-        """GET /webhooks/{webhook_id}.
+        """Get a webhook.
+
+        Calls `GET /webhooks/{webhook_id}`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
+            webhook_id: The webhook ID.
 
         Returns:
-            The requested webhook.
+            The raw webhook payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route("GET", "/webhooks/{webhook_id}", webhook_id=webhook_id)
@@ -2885,14 +3922,20 @@ class HTTPClient:
     async def get_webhook_with_token(
         self, webhook_id: int | str, token: str
     ) -> dict[str, Any]:
-        """GET /webhooks/{webhook_id}/{token}.
+        """Get a webhook using its token instead of account authorization.
+
+        Calls `GET /webhooks/{webhook_id}/{token}`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
 
         Returns:
-            The requested webhook with token.
+            The raw webhook payload.
+
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route(
@@ -2911,16 +3954,24 @@ class HTTPClient:
         avatar: str | None | UnsetType = UNSET,
         channel_id: int | str | None = None,
     ) -> dict[str, Any]:
-        """PATCH /webhooks/{webhook_id}.
+        """Edit a webhook.
+
+        Calls `PATCH /webhooks/{webhook_id}`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            name: Name to assign or resolve in this operation.
-            avatar: Replacement avatar; on an edit, omission preserves it and None clears it.
-            channel_id: Identity of the channel used by this operation.
+            webhook_id: The webhook ID.
+            name: The new name.
+            avatar: The new avatar as a base64 data URI, or `None` to remove it. Leave
+                it out to keep it.
+            channel_id: The channel to move the webhook to.
 
         Returns:
-            The result of this operation.
+            The raw updated webhook payload.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         payload: dict[str, Any] = {}
         if name is not None:
@@ -2943,17 +3994,25 @@ class HTTPClient:
         avatar: str | None | UnsetType = UNSET,
         channel_id: int | str | None = None,
     ) -> dict[str, Any]:
-        """PATCH /webhooks/{webhook_id}/{token}.
+        """Edit a webhook using its token.
+
+        Calls `PATCH /webhooks/{webhook_id}/{token}`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            name: Name to assign or resolve in this operation.
-            avatar: Replacement avatar; on an edit, omission preserves it and None clears it.
-            channel_id: Identity of the channel used by this operation.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
+            name: The new name.
+            avatar: The new avatar as a base64 data URI, or `None` to remove it. Leave
+                it out to keep it.
+            channel_id: Must be `None`; a token can't move the webhook.
 
         Returns:
-            The result of this operation.
+            The raw updated webhook payload.
+
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+            ValueError: `channel_id` was given.
         """
         payload: dict[str, Any] = {}
         if name is not None:
@@ -2975,14 +4034,18 @@ class HTTPClient:
     async def delete_webhook(
         self, webhook_id: int | str, *, reason: str | None = None
     ) -> None:
-        """DELETE /webhooks/{webhook_id}.
+        """Delete a webhook.
+
+        Calls `DELETE /webhooks/{webhook_id}`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            reason: Audit-log reason forwarded when the underlying operation supports it.
+            webhook_id: The webhook ID.
+            reason: The audit log reason, sent as `X-Audit-Log-Reason`.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route("DELETE", "/webhooks/{webhook_id}", webhook_id=webhook_id),
@@ -2992,14 +4055,17 @@ class HTTPClient:
     async def delete_webhook_with_token(
         self, webhook_id: int | str, token: str
     ) -> None:
-        """DELETE /webhooks/{webhook_id}/{token}.
+        """Delete a webhook using its token.
+
+        Calls `DELETE /webhooks/{webhook_id}/{token}`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
 
-        Returns:
-            None.
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -3028,28 +4094,42 @@ class HTTPClient:
         favorite_meme_id: int | str | None = None,
         sticker_ids: list[int | str] | None = None,
         tts: bool | None = None,
+        thread_id: int | str | None = None,
+        thread_name: str | None = None,
+        applied_tags: list[int | str] | None = None,
     ) -> dict[str, Any] | None:
-        """POST /webhooks/{webhook_id}/{token}.
+        """Send a message through a webhook.
+
+        Calls `POST /webhooks/{webhook_id}/{token}`. With `files` the request is sent as
+        multipart form data.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            content: Text content sent in the message.
-            embeds: Rich embeds in display order; an empty list removes them on an edit.
-            username: Username used by this operation.
-            avatar_url: Avatar URL override for this webhook message.
-            wait: Whether to return the created webhook message instead of an empty response.
-            files: Files uploaded with this message in the supplied order.
-            allowed_mentions: Mention policy, including explicit empty selections and false flags.
-            message_reference: Reply or forward reference and any explicit attachment/embed selections.
-            flags: Bit mask governing the object's documented flags.
-            nonce: Caller-selected correlation value echoed by the operation when supported.
-            favorite_meme_id: Identity of the favorite meme used by this operation.
-            sticker_ids: IDs of the sticker resources selected by this operation.
-            tts: Whether the message requests text-to-speech playback.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
+            content: The message text.
+            embeds: Embeds, as dicts.
+            username: Overrides the webhook's name for this message.
+            avatar_url: Overrides the webhook's avatar for this message.
+            wait: Whether to wait for the message and return it.
+            files: Files to upload, as `File.to_dict()` dicts.
+            allowed_mentions: The mention policy, merged over the client default.
+            message_reference: The message to reply to or forward, as a dict or an
+                object with `to_dict()`.
+            flags: The message flags bitfield.
+            nonce: A client value Fluxer echoes back on the created message.
+            favorite_meme_id: A saved meme of the current user to attach.
+            sticker_ids: The IDs of stickers to send, at most 3.
+            tts: Whether to send the message as text-to-speech.
+            thread_id: A thread in the webhook's channel to post in.
+            thread_name: Creates a forum post with this title (forum or media webhooks).
+            applied_tags: Tag IDs for the new forum post, at most 5.
 
         Returns:
-            The result of this operation.
+            The raw message payload when `wait` is true, otherwise `None`.
+
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "POST", "/webhooks/{webhook_id}/{token}", webhook_id=webhook_id, token=token
@@ -3081,12 +4161,57 @@ class HTTPClient:
             payload["sticker_ids"] = [str(sticker_id) for sticker_id in sticker_ids]
         if tts is not None:
             payload["tts"] = tts
-        params = {"wait": "true"} if wait else None
+        if thread_name is not None:
+            payload["thread_name"] = thread_name
+        if applied_tags is not None:
+            payload["applied_tags"] = [str(tag) for tag in applied_tags]
+        params: dict[str, Any] = {}
+        if wait:
+            params["wait"] = "true"
+        if thread_id is not None:
+            params["thread_id"] = str(thread_id)
         if files:
             return await self.request(
-                route, data=_multipart(payload, files), params=params
+                route, data=_multipart(payload, files), params=params or None
             )
-        return await self.request(route, json=payload, params=params)
+        return await self.request(route, json=payload, params=params or None)
+
+    async def get_webhook_message(
+        self,
+        webhook_id: int | str,
+        token: str,
+        message_id: int | str,
+        *,
+        thread_id: int | str | None = None,
+    ) -> dict[str, Any]:
+        """Get a message the webhook sent.
+
+        Calls `GET /webhooks/{webhook_id}/{token}/messages/{message_id}`.
+
+        Args:
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
+            message_id: The message ID.
+            thread_id: The thread the message is in, when it isn't in the webhook's
+                channel.
+
+        Returns:
+            The raw message payload.
+
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
+        """
+        return await self.request(
+            self._route(
+                "GET",
+                "/webhooks/{webhook_id}/{token}/messages/{message_id}",
+                webhook_id=webhook_id,
+                token=token,
+                message_id=message_id,
+            ),
+            params=_thread_params(thread_id),
+        )
 
     async def edit_webhook_message(
         self,
@@ -3098,20 +4223,31 @@ class HTTPClient:
         embeds: list[dict[str, Any]] | None = None,
         allowed_mentions: Any | None | UnsetType = UNSET,
         flags: int | None = None,
+        thread_id: int | str | None = None,
     ) -> dict[str, Any]:
-        """PATCH /webhooks/{webhook_id}/{token}/messages/{message_id}.
+        """Edit a message the webhook sent.
+
+        Calls `PATCH /webhooks/{webhook_id}/{token}/messages/{message_id}`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            message_id: Identity of the message used by this operation.
-            content: Message text. On edits, omission preserves the text and None clears it.
-            embeds: Rich embeds in display order; an empty list removes them on an edit.
-            allowed_mentions: Mention policy, including explicit empty selections and false flags.
-            flags: Bit mask governing the object's documented flags.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
+            message_id: The message ID.
+            content: The new message text. Leave it out to keep the text, or pass `None`
+                to clear it.
+            embeds: The new embeds. An empty list removes all embeds.
+            allowed_mentions: The mention policy. The client default only applies when
+                `content` changes.
+            flags: The message flags bitfield.
+            thread_id: The thread the message is in, when it isn't in the webhook's
+                channel.
 
         Returns:
-            The result of this operation.
+            The raw updated message payload.
+
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         route = self._route(
             "PATCH",
@@ -3130,20 +4266,30 @@ class HTTPClient:
             payload["allowed_mentions"] = mentions
         if flags is not None:
             payload["flags"] = flags
-        return await self.request(route, json=payload)
+        return await self.request(route, json=payload, params=_thread_params(thread_id))
 
     async def delete_webhook_message(
-        self, webhook_id: int | str, token: str, message_id: int | str
+        self,
+        webhook_id: int | str,
+        token: str,
+        message_id: int | str,
+        *,
+        thread_id: int | str | None = None,
     ) -> None:
-        """DELETE /webhooks/{webhook_id}/{token}/messages/{message_id}.
+        """Delete a message the webhook sent.
+
+        Calls `DELETE /webhooks/{webhook_id}/{token}/messages/{message_id}`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            message_id: Identity of the message used by this operation.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
+            message_id: The message ID.
+            thread_id: The thread the message is in, when it isn't in the webhook's
+                channel.
 
-        Returns:
-            None.
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -3152,7 +4298,8 @@ class HTTPClient:
                 webhook_id=webhook_id,
                 token=token,
                 message_id=message_id,
-            )
+            ),
+            params=_thread_params(thread_id),
         )
 
     async def execute_github_webhook(
@@ -3163,18 +4310,23 @@ class HTTPClient:
         *,
         event: str | None = None,
         delivery: str | None = None,
+        thread_id: int | str | None = None,
     ) -> None:
-        """POST /webhooks/{webhook_id}/{token}/github.
+        """Send a GitHub event through a webhook.
+
+        Calls `POST /webhooks/{webhook_id}/{token}/github`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            payload: Operation-specific fields in the documented request shape.
-            event: Event name used for registration or webhook callback headers.
-            delivery: GitHub delivery identifier used for callback deduplication.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
+            payload: The GitHub event body.
+            event: The GitHub event name, sent as `X-GitHub-Event`.
+            delivery: The GitHub delivery ID, sent as `X-GitHub-Delivery`.
+            thread_id: The thread to post in. Required for forum or media webhooks.
 
-        Returns:
-            None.
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route(
@@ -3184,6 +4336,7 @@ class HTTPClient:
                 token=token,
             ),
             json=payload,
+            params=_thread_params(thread_id),
             headers={
                 k: v
                 for k, v in {
@@ -3197,15 +4350,18 @@ class HTTPClient:
     async def execute_instatus_webhook(
         self, webhook_id: int | str, token: str, payload: dict[str, Any]
     ) -> None:
-        """POST /webhooks/{webhook_id}/{token}/instatus.
+        """Send an Instatus event through a webhook.
+
+        Calls `POST /webhooks/{webhook_id}/{token}/instatus`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            payload: Operation-specific fields in the documented request shape.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
+            payload: The Instatus event body.
 
-        Returns:
-            None.
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route(
@@ -3218,17 +4374,29 @@ class HTTPClient:
         )
 
     async def execute_slack_webhook(
-        self, webhook_id: int | str, token: str, payload: dict[str, Any]
+        self,
+        webhook_id: int | str,
+        token: str,
+        payload: dict[str, Any],
+        *,
+        thread_id: int | str | None = None,
     ) -> str:
-        """POST /webhooks/{webhook_id}/{token}/slack.
+        """Send a Slack-format message through a webhook.
+
+        Calls `POST /webhooks/{webhook_id}/{token}/slack`.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            payload: Operation-specific fields in the documented request shape.
+            webhook_id: The webhook ID.
+            token: The webhook token. Keep it secret.
+            payload: The Slack message body, such as `text` and `username`.
+            thread_id: The thread to post in. Required for forum or media webhooks.
 
         Returns:
-            The result of this operation.
+            The plain-text response body.
+
+        Raises:
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         return await self.request(
             self._route(
@@ -3238,6 +4406,7 @@ class HTTPClient:
                 token=token,
             ),
             json=payload,
+            params=_thread_params(thread_id),
         )
 
     def _emoji_to_url_format(self, emoji: Any) -> str:
@@ -3256,17 +4425,20 @@ class HTTPClient:
     async def add_reaction(
         self, channel_id: int | str, message_id: int | str, emoji: Any
     ) -> None:
-        """PUT /channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me.
+        """React to a message as the current account.
 
-        Add a reaction to a message.
+        Calls `PUT /channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me`.
 
         Args:
-            channel_id: Channel ID
-            message_id: Message ID
-            emoji: Emoji to react with (PartialEmoji, Emoji, or unicode string)
+            channel_id: The channel ID.
+            message_id: The message ID.
+            emoji: The emoji: an `Emoji` or `PartialEmoji`, custom emoji markup such as
+                `<:name:123>`, or a Unicode emoji or `:alias:` string.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         emoji_str = self._emoji_to_url_format(emoji)
         await self.request(
@@ -3286,18 +4458,22 @@ class HTTPClient:
         emoji: Any,
         user_id: int | str = "@me",
     ) -> None:
-        """DELETE /channels/{channel_id}/messages/{message_id}/reactions/{emoji}/{user_id}.
+        """Remove a reaction from a message.
 
-        Remove a reaction from a message.
+        Calls `DELETE
+        /channels/{channel_id}/messages/{message_id}/reactions/{emoji}/{user_id}`.
 
         Args:
-            channel_id: Channel ID
-            message_id: Message ID
-            emoji: Emoji to remove (PartialEmoji, Emoji, or unicode string)
-            user_id: User ID to remove reaction from (default: @me)
+            channel_id: The channel ID.
+            message_id: The message ID.
+            emoji: The emoji: an `Emoji` or `PartialEmoji`, custom emoji markup such as
+                `<:name:123>`, or a Unicode emoji or `:alias:` string.
+            user_id: Whose reaction to remove. Defaults to `@me`, the current account.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         emoji_str = self._emoji_to_url_format(emoji)
         await self.request(
@@ -3320,19 +4496,25 @@ class HTTPClient:
         limit: int = 25,
         after: int | str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /channels/{channel_id}/messages/{message_id}/reactions/{emoji}.
+        """Get one page of the users who reacted with an emoji.
 
-        Get users who reacted with a specific emoji.
+        Calls `GET /channels/{channel_id}/messages/{message_id}/reactions/{emoji}`.
 
         Args:
-            channel_id: Channel ID
-            message_id: Message ID
-            emoji: Emoji to get users for (PartialEmoji, Emoji, or unicode string)
-            limit: Max number of users to return (1-100, default 25)
-            after: Get users after this user ID
+            channel_id: The channel ID.
+            message_id: The message ID.
+            emoji: The emoji: an `Emoji` or `PartialEmoji`, custom emoji markup such as
+                `<:name:123>`, or a Unicode emoji or `:alias:` string.
+            limit: The number of users, 1 to 100.
+            after: Only return users with a higher ID.
 
         Returns:
-            List of user objects
+            A list of raw user payloads.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         emoji_str = self._emoji_to_url_format(emoji)
         params: dict[str, Any] = {"limit": limit}
@@ -3352,16 +4534,18 @@ class HTTPClient:
     async def delete_all_reactions(
         self, channel_id: int | str, message_id: int | str
     ) -> None:
-        """DELETE /channels/{channel_id}/messages/{message_id}/reactions.
+        """Remove every reaction from a message.
 
-        Remove all reactions from a message.
+        Calls `DELETE /channels/{channel_id}/messages/{message_id}/reactions`.
 
         Args:
-            channel_id: Channel ID
-            message_id: Message ID
+            channel_id: The channel ID.
+            message_id: The message ID.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route(
@@ -3375,17 +4559,20 @@ class HTTPClient:
     async def delete_all_reactions_for_emoji(
         self, channel_id: int | str, message_id: int | str, emoji: Any
     ) -> None:
-        """DELETE /channels/{channel_id}/messages/{message_id}/reactions/{emoji}.
+        """Remove every reaction of one emoji from a message.
 
-        Remove all reactions of a specific emoji from a message.
+        Calls `DELETE /channels/{channel_id}/messages/{message_id}/reactions/{emoji}`.
 
         Args:
-            channel_id: Channel ID
-            message_id: Message ID
-            emoji: Emoji to remove all reactions for (PartialEmoji, Emoji, or unicode string)
+            channel_id: The channel ID.
+            message_id: The message ID.
+            emoji: The emoji: an `Emoji` or `PartialEmoji`, custom emoji markup such as
+                `<:name:123>`, or a Unicode emoji or `:alias:` string.
 
-        Returns:
-            None.
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         emoji_str = self._emoji_to_url_format(emoji)
         await self.request(
@@ -3398,14 +4585,38 @@ class HTTPClient:
             )
         )
 
-    async def delete_invite(self, invite_code: str) -> None:
-        """Revoke an invite using the authenticated caller's permissions.
+    async def get_invite(self, invite_code: str) -> dict[str, Any]:
+        """Fetch an invite without using it up.
+
+        Calls `GET /invites/{invite_code}`. Codes from created invites are
+        case-sensitive; custom invite URL codes are not.
 
         Args:
-            invite_code: Invite code used by this operation.
+            invite_code: The invite code (1 to 256 characters).
 
         Returns:
-            None.
+            The raw invite payload.
+
+        Raises:
+            NotFound: The invite, or the guild or channel it points to, is gone.
+            HTTPException: The request failed.
+        """
+        return await self.request(
+            self._route("GET", "/invites/{invite_code}", invite_code=invite_code)
+        )
+
+    async def delete_invite(self, invite_code: str) -> None:
+        """Delete an invite.
+
+        Calls `DELETE /invites/{invite_code}`.
+
+        Args:
+            invite_code: The invite code.
+
+        Raises:
+            Forbidden: You lack the permission this route needs.
+            NotFound: A resource named in the route doesn't exist.
+            HTTPException: The request failed.
         """
         await self.request(
             self._route("DELETE", "/invites/{invite_code}", invite_code=invite_code)

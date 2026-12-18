@@ -1,7 +1,4 @@
-"""Reaction helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Re-exports `Reaction`, the model for one emoji's reactions on a message."""
 
 from __future__ import annotations
 

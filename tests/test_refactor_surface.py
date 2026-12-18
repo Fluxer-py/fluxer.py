@@ -147,7 +147,7 @@ async def test_message_edit_accepts_single_embed() -> None:
 async def test_webhook_message_helpers() -> None:
     http = FakeHTTP()
     webhook = fluxer.Webhook.from_url(
-        "https://api.fluxer.app/v1/webhooks/123/token-value",
+        "https://fluxer.com/api/v1/webhooks/123/token-value",
         http=cast(Any, http),
     )
     message = fluxer.WebhookMessage.from_data(

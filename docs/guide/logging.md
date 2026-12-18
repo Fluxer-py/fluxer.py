@@ -6,7 +6,7 @@ icon: lucide/scroll-text
 
 fluxer.py logs through Python's standard `logging` module, under the `fluxer`
 logger (`fluxer.client`, `fluxer.gateway`, `fluxer.http`, ...). `bot.run()` sets
-up a console handler for you, the same way discord.py does, so a new bot prints
+up a console handler for you, like the equivalent, so a new bot prints
 its connection and rate limit messages without any setup:
 
 ```py
@@ -38,7 +38,7 @@ to never use it, or `use_rich=True` to always use it.
 
 ## Configuring `run()`
 
-`run()` takes the same logging arguments as discord.py's:
+`run()` takes the equivalent logging arguments:
 
 ```py
 import logging

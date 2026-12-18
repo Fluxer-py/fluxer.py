@@ -1,6 +1,7 @@
-"""Structural protocols describing the minimal identities used by this package.
+"""Structural protocols for type hints, such as `Snowflake`.
 
-This module documents the existing implementation and its supported public surface.
+Any object with the right attributes satisfies these protocols; nothing has to
+inherit from them. They only promise an `id`.
 """
 
 from __future__ import annotations
@@ -9,62 +10,75 @@ from typing import Protocol
 
 
 class Snowflake(Protocol):
-    """Snowflake data and behaviour.
+    """An object with a snowflake ID.
+
+    Any model with an integer `id` attribute matches, including
+    [Object][fluxer.Object]. Use it in type hints for parameters that only
+    need an ID.
 
     Attributes:
-        id: Identity of the object used by this operation.
+        id: The snowflake ID.
     """
 
     id: int
 
 
 class User(Snowflake, Protocol):
-    """Structural user identity required by the existing interfaces.
+    """A user-like object.
 
-    This protocol requires only an id; it does not promise profile fields.
+    This protocol requires only an `id`; it does not promise profile fields
+    such as `name`.
 
     Attributes:
-        id: Identity of the object used by this operation.
+        id: The snowflake ID.
     """
 
     pass
 
 
 class PrivateChannel(Snowflake, Protocol):
-    """Private Channel data and behaviour.
+    """A private (DM or group DM) channel.
+
+    This protocol requires only an `id`.
 
     Attributes:
-        id: Identity of the object used by this operation.
+        id: The snowflake ID.
     """
 
     pass
 
 
 class GuildChannel(Snowflake, Protocol):
-    """Guild Channel data and behaviour.
+    """A channel that belongs to a guild.
+
+    This protocol requires only an `id`.
 
     Attributes:
-        id: Identity of the object used by this operation.
+        id: The snowflake ID.
     """
 
     pass
 
 
 class Messageable(Snowflake, Protocol):
-    """Messageable data and behaviour.
+    """Something messages can be sent to, such as a channel or user.
+
+    This protocol requires only an `id`; it does not declare `send()`.
 
     Attributes:
-        id: Identity of the object used by this operation.
+        id: The snowflake ID.
     """
 
     pass
 
 
 class Connectable(Snowflake, Protocol):
-    """Connectable data and behaviour.
+    """Something a voice connection can join, such as a voice channel.
+
+    This protocol requires only an `id`.
 
     Attributes:
-        id: Identity of the object used by this operation.
+        id: The snowflake ID.
     """
 
     pass

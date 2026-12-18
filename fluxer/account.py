@@ -1,7 +1,7 @@
-"""Fluxer-native current-account API models.
+"""Models for the current account: sessions, MFA, settings and connections.
 
-These models represent user-token-sensitive surfaces and intentionally keep
-Fluxer payload shapes through ``raw_data``.
+These cover endpoints meant for user accounts, and keep the original Fluxer payload
+available through ``raw_data``.
 """
 
 from .fluxer_models import (

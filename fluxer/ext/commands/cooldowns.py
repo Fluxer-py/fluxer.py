@@ -1,7 +1,4 @@
-"""Cooldowns helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Command cooldowns and concurrency limits, tracked per bucket in the bot process."""
 
 from __future__ import annotations
 
@@ -14,11 +11,18 @@ from .errors import MaxConcurrencyReached
 
 
 class BucketType(Enum):
-    """Bucket Type data and behaviour.
+    """How cooldowns and concurrency limits group invocations into buckets.
+
+    Each bucket is tracked separately. These limits are local to the bot and have
+    nothing to do with Fluxer's HTTP rate limits.
 
     Attributes:
-        name: Symbolic name of this enumeration member.
-        value: Numeric wire or compatibility value of this member.
+        default: One bucket shared by every invocation.
+        user: One bucket per author.
+        guild: One bucket per guild. Every direct message shares a single bucket.
+        channel: One bucket per channel.
+        member: One bucket per author in each guild. Direct messages are grouped by
+            author.
     """
 
     default = 0
@@ -28,13 +32,14 @@ class BucketType(Enum):
     member = 4
 
     def get_key(self, message: Any) -> Any:
-        """Derive the command bucket key from its invocation context.
+        """Return the bucket key for a message.
 
         Args:
-            message: Message supplying content and channel/guild context.
+            message: The message that invoked the command.
 
         Returns:
-            The requested key.
+            The key identifying the message's bucket: an ID, a `(guild_id, author_id)`
+            tuple for `member`, or `None` for `default`.
         """
         if self is BucketType.user:
             return getattr(getattr(message, "author", None), "id", None)
@@ -51,12 +56,15 @@ class BucketType(Enum):
 
 
 class Cooldown:
-    """Cooldown data and behaviour.
+    """A token-bucket cooldown that allows `rate` uses every `per` seconds.
+
+    The window starts with the first use after the bucket was full. You normally get
+    these from `cooldown()` rather than creating them yourself.
 
     Attributes:
-        rate: Rate.
-        per: Per.
-        type: Type used by this operation.
+        rate: The number of uses allowed in each window.
+        per: The length of the window, in seconds.
+        type: The `BucketType` this cooldown is grouped by.
     """
 
     rate: int
@@ -65,12 +73,12 @@ class Cooldown:
     def __init__(
         self, rate: int, per: float, type: BucketType = BucketType.default
     ) -> None:
-        """Initialize the cooldown with the supplied configuration.
+        """Create a cooldown.
 
         Args:
-            rate: Number of uses permitted during the local cooldown interval.
-            per: Length of the local cooldown interval in seconds.
-            type: Type used by this operation.
+            rate: The number of uses allowed in each window.
+            per: The length of the window, in seconds.
+            type: How invocations are grouped into buckets.
         """
         self.rate = int(rate)
         self.per = float(per)
@@ -80,21 +88,21 @@ class Cooldown:
         self._last = 0.0
 
     def copy(self) -> "Cooldown":
-        """Copy.
+        """Return a new cooldown with the same settings and a full bucket.
 
         Returns:
-            The result of this operation.
+            The new `Cooldown`.
         """
         return Cooldown(self.rate, self.per, self.type)
 
     def get_tokens(self, current: float | None = None) -> int:
-        """Return the local cooldown tokens available at the supplied time.
+        """Return how many uses are left in the current window.
 
         Args:
-            current: Clock value used when calculating cooldown state.
+            current: The time to check, as a Unix timestamp. Defaults to now.
 
         Returns:
-            The requested tokens.
+            The remaining uses; `rate` once the window has expired.
         """
         current = current or time.time()
         if current > self._window + self.per:
@@ -102,13 +110,13 @@ class Cooldown:
         return self._tokens
 
     def get_retry_after(self, current: float | None = None) -> float:
-        """Return the delay before the local cooldown admits another invocation.
+        """Return how long until the cooldown allows another use.
 
         Args:
-            current: Clock value used when calculating cooldown state.
+            current: The time to check, as a Unix timestamp. Defaults to now.
 
         Returns:
-            The requested retry after.
+            The wait in seconds, or `0.0` if a use is available now.
         """
         current = current or time.time()
         tokens = self.get_tokens(current)
@@ -117,13 +125,14 @@ class Cooldown:
         return 0.0
 
     def update_rate_limit(self, current: float | None = None) -> float | None:
-        """Consume local cooldown tokens and return any required retry delay.
+        """Use one token, if one is available.
 
         Args:
-            current: Clock value used when calculating cooldown state.
+            current: The time of the use, as a Unix timestamp. Defaults to now.
 
         Returns:
-            The result of this operation.
+            `None` if the use was allowed, otherwise the seconds to wait before
+            retrying.
         """
         current = current or time.time()
         self._last = current
@@ -136,27 +145,24 @@ class Cooldown:
         return None
 
     def reset(self) -> None:
-        """Reset.
-
-        Returns:
-            None.
-        """
+        """Refill the bucket so all `rate` uses are available again."""
         self._tokens = self.rate
         self._last = 0.0
 
 
 class CooldownMapping:
-    """Cooldown Mapping data and behaviour.
+    """The per-bucket `Cooldown` objects for one command.
 
-    Attributes:
-        get_bucket: Resolve the independently tracked cooldown for an invocation.
+    It holds a template cooldown and creates a copy for each new bucket key the first
+    time it's seen.
     """
 
     def __init__(self, original: Cooldown | None) -> None:
-        """Initialize the cooldown mapping with the supplied configuration.
+        """Create a mapping from a template cooldown.
 
         Args:
-            original: Original exception retained for diagnostics.
+            original: The template cooldown, or `None` for a command without a
+                cooldown.
         """
         self._cooldown = original
         self._cache: dict[Any, Cooldown] = {}
@@ -165,35 +171,35 @@ class CooldownMapping:
     def from_cooldown(
         cls, rate: int, per: float, type: BucketType
     ) -> "CooldownMapping":
-        """Build independent cooldown buckets from one rate configuration.
+        """Create a mapping from cooldown settings.
 
         Args:
-            rate: Number of uses permitted during the local cooldown interval.
-            per: Length of the local cooldown interval in seconds.
-            type: Type used by this operation.
+            rate: The number of uses allowed in each window.
+            per: The length of the window, in seconds.
+            type: How invocations are grouped into buckets.
 
         Returns:
-            A parsed CooldownMapping instance.
+            The new `CooldownMapping`.
         """
         return cls(Cooldown(rate, per, type))
 
     def copy(self) -> "CooldownMapping":
-        """Copy.
+        """Return a new mapping with the same template and no tracked buckets.
 
         Returns:
-            The result of this operation.
+            The new `CooldownMapping`.
         """
         return CooldownMapping(self._cooldown.copy() if self._cooldown else None)
 
     def get_bucket(self, message: Any, current: float | None = None) -> Cooldown | None:
-        """Resolve the local cooldown bucket for a message.
+        """Return the cooldown bucket for a message, creating it if needed.
 
         Args:
-            message: Message supplying content and channel/guild context.
-            current: Clock value used when calculating cooldown state.
+            message: The message that invoked the command.
+            current: Accepted for compatibility and ignored.
 
         Returns:
-            The requested bucket, or None when no matching value is available.
+            The message's `Cooldown`, or `None` if the mapping has no cooldown.
         """
         if self._cooldown is None:
             return None
@@ -205,37 +211,43 @@ class CooldownMapping:
     def update_rate_limit(
         self, message: Any, current: float | None = None
     ) -> float | None:
-        """Consume local cooldown tokens and return any required retry delay.
+        """Use one token from the message's bucket.
 
         Args:
-            message: Message supplying content and channel/guild context.
-            current: Clock value used when calculating cooldown state.
+            message: The message that invoked the command.
+            current: The time of the use, as a Unix timestamp. Defaults to now.
 
         Returns:
-            The result of this operation.
+            `None` if the use was allowed or there is no cooldown, otherwise the seconds
+            to wait before retrying.
         """
         bucket = self.get_bucket(message, current)
         return None if bucket is None else bucket.update_rate_limit(current)
 
 
 class MaxConcurrency:
-    """Max Concurrency data and behaviour.
+    """A limit on how many invocations of a command may run at once in each bucket.
+
+    You normally get these from `max_concurrency()` rather than creating them
+    yourself.
 
     Attributes:
-        number: Maximum concurrent command invocations allowed for a bucket.
-        per: Length of the local cooldown interval in seconds.
-        wait: Whether to return the created webhook message instead of an empty response.
+        number: The most invocations that may run at once in one bucket.
+        per: The `BucketType` invocations are grouped by.
+        wait: Whether a new invocation waits for a free slot. When `False` it fails
+            with `MaxConcurrencyReached` instead.
     """
 
     def __init__(
         self, number: int, per: BucketType = BucketType.default, *, wait: bool = False
     ) -> None:
-        """Initialize the max concurrency with the supplied configuration.
+        """Create a concurrency limit.
 
         Args:
-            number: Maximum concurrent command invocations allowed for a bucket.
-            per: Length of the local cooldown interval in seconds.
-            wait: Whether to return the created webhook message instead of an empty response.
+            number: The most invocations that may run at once in one bucket.
+            per: How invocations are grouped into buckets.
+            wait: Whether to wait for a free slot instead of raising
+                `MaxConcurrencyReached`.
         """
         self.number: int = number
         self.per: BucketType = per
@@ -243,32 +255,32 @@ class MaxConcurrency:
         self._mapping: dict[Any, asyncio.Semaphore] = {}
 
     def copy(self) -> "MaxConcurrency":
-        """Copy.
+        """Return a new limit with the same settings and no running invocations.
 
         Returns:
-            The result of this operation.
+            The new `MaxConcurrency`.
         """
         return MaxConcurrency(self.number, self.per, wait=self.wait)
 
     def get_key(self, message: Any) -> Any:
-        """Derive the command bucket key from its invocation context.
+        """Return the bucket key for a message.
 
         Args:
-            message: Message supplying content and channel/guild context.
+            message: The message that invoked the command.
 
         Returns:
-            The requested key.
+            The key identifying the message's bucket.
         """
         return self.per.get_key(message)
 
     async def acquire(self, message: Any) -> None:
-        """Acquire.
+        """Take a slot in the message's bucket.
 
         Args:
-            message: Message supplying content and channel/guild context.
+            message: The message that invoked the command.
 
-        Returns:
-            None.
+        Raises:
+            MaxConcurrencyReached: All slots are taken and `wait` is `False`.
         """
         key = self.get_key(message)
         sem = self._mapping.setdefault(key, asyncio.Semaphore(self.number))
@@ -277,13 +289,10 @@ class MaxConcurrency:
         await sem.acquire()
 
     async def release(self, message: Any) -> None:
-        """Release.
+        """Free a slot in the message's bucket.
 
         Args:
-            message: Message supplying content and channel/guild context.
-
-        Returns:
-            None.
+            message: The message that invoked the command.
         """
         key = self.get_key(message)
         sem = self._mapping.get(key)

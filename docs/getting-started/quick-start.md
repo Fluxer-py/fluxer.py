@@ -7,6 +7,9 @@ icon: lucide/bot
 !!! danger
     This documentation is a _Work in Progress_ and only meant to be used with the current [rework version](https://github.com/Fluxer-py/fluxer.py/tree/rework) of Fluxer.py, if you are not sure you're using it, you're probably using the stable 0.4.2 version and this docs might not work for  you.
 
+Install fluxer.py and get a bot token first, as shown on the
+[Installation](installation.md) page.
+
 A simple bot with a ping command:
 
 ```py
@@ -26,9 +29,11 @@ async def ping(ctx: commands.Context):
     await ctx.reply("Pong!")
 
 if __name__ == "__main__":
-    TOKEN = "your_bot_token"
-    bot.run(TOKEN)
+    bot.run(os.environ["FLUXER_TOKEN"])
 ```
+
+`bot.run()` blocks until the bot stops. To start it from your own async code,
+see [Running your bot](../guide/running.md).
 
 `fluxer.Bot` is the command bot exported from `fluxer.ext.commands`. Its help
 command is available as soon as you create the bot with a prefix. Users can run
@@ -57,11 +62,70 @@ Pass `help_command=None` when constructing the bot to disable built-in help,
 or provide a `commands.HelpCommand` instance to replace it. A command prefix
 is required when constructing `fluxer.Bot`.
 
+### Command prefixes
+
+`command_prefix` accepts a single string or a list of strings. With a list, the
+bot answers to any of them, and the longest matching prefix wins, so `"!!"` and
+`"!"` can be used together:
+
+```py
+bot = fluxer.Bot(command_prefix=["!", "?"])
+```
+
+To answer to a mention of the bot, use `commands.when_mentioned`, or
+`commands.when_mentioned_or(...)` to combine mentions with other prefixes:
+
+```py
+bot = fluxer.Bot(command_prefix=commands.when_mentioned_or("!"))
+```
+
+`command_prefix` can also be a function that receives the bot and the message
+and returns a string or a list of strings. It runs for every message, which
+makes per-community prefixes possible. It can be a normal function or an
+`async` one, so it can read from a database:
+
+```py
+DEFAULT_PREFIX = "!"
+prefixes: dict[int, str] = {}  # community ID -> prefix, loaded however you like
+
+async def get_prefix(bot: fluxer.Bot, message: fluxer.Message) -> list[str]:
+    if message.guild is None:  # DMs have no community settings
+        return commands.when_mentioned_or(DEFAULT_PREFIX)(bot, message)
+    prefix = prefixes.get(message.guild.id, DEFAULT_PREFIX)
+    return commands.when_mentioned_or(prefix)(bot, message)
+
+bot = fluxer.Bot(command_prefix=get_prefix)
+
+@bot.command()
+@commands.guild_only()
+async def setprefix(ctx: commands.Context, prefix: str):
+    """Change the prefix for this community."""
+    prefixes[ctx.guild.id] = prefix
+    await ctx.reply(f"Prefix set to `{prefix}`")
+```
+
+Keep the mention in the list when prefixes are configurable: if someone forgets
+the prefix they set, `@bot help` still works.
+
+In a `fluxer.Bot` subclass you can override `get_prefix` instead of passing a
+function. Whatever it returns is used for that message, and `ctx.prefix` holds
+the prefix that was matched:
+
+```py
+class MyBot(fluxer.Bot):
+    def __init__(self):
+        super().__init__(command_prefix=DEFAULT_PREFIX)
+
+    async def get_prefix(self, message: fluxer.Message) -> str | list[str]:
+        if message.guild is None:
+            return DEFAULT_PREFIX
+        return prefixes.get(message.guild.id, DEFAULT_PREFIX)
+```
+
 ### Hidden commands
 
 Pass `hidden=True` to keep a command or group out of the help listings. It
-still runs normally, and `!help <name>` still shows its own page, as in
-discord.py:
+still runs normally, and `!help <name>` still shows its own page:
 
 ```py
 @bot.command(hidden=True)

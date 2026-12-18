@@ -1,6 +1,7 @@
-"""Extension modules for fluxer.
+"""Optional extensions that build on the core client.
 
-The names below expose the package's existing supported behaviour.
+`fluxer.ext.commands` adds a prefix-command framework and `fluxer.ext.tasks` adds
+background loops.
 """
 
 from . import commands, tasks

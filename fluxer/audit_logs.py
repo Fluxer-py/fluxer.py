@@ -1,7 +1,4 @@
-"""Audit logs helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Guild audit log models: the log page, its entries, their changes and options."""
 
 from __future__ import annotations
 
@@ -44,17 +41,16 @@ class AuditLogChange:
       alone.
 
     A creation has only ``new_value``, a deletion only ``old_value``, and a
-    modification both. A side that was absent is also None here, so use
-    :attr:`has_old_value` / :attr:`has_new_value` to tell "absent" from
-    "explicitly null". An update lists only fields whose value differs.
+    modification both. A side that was absent is also `None` here, so use
+    `has_old_value` and `has_new_value` to tell "absent" from "explicitly
+    null". An update lists only fields whose value differs.
 
     Attributes:
-        key: Name of the changed field, from the change fields of the target entity.
-        old_value: Value before the action; None when absent or null.
-        new_value: Value after the action; None when absent or null.
-        raw_data: Original change object; excluded from repr.
-        has_old_value: Whether the payload included ``old_value``.
-        has_new_value: Whether the payload included ``new_value``.
+        key: The name of the changed field, from the change fields of the
+            target entity, such as `"name"` or `"roles"`.
+        old_value: The value before the action, or `None` when absent or null.
+        new_value: The value after the action, or `None` when absent or null.
+        raw_data: The audit log change object. Hidden from `repr()`.
     """
 
     key: str
@@ -64,28 +60,26 @@ class AuditLogChange:
 
     @property
     def has_old_value(self) -> bool:
-        """Whether the payload included ``old_value`` (possibly as null).
+        """Whether the payload included `old_value`, possibly as null.
 
-        Returns:
-            False for a creation, which records only the new value.
+        `False` for a creation, which records only the new value.
         """
         return "old_value" in self.raw_data
 
     @property
     def has_new_value(self) -> bool:
-        """Whether the payload included ``new_value`` (possibly as null).
+        """Whether the payload included `new_value`, possibly as null.
 
-        Returns:
-            False for a deletion, which records only the old value.
+        `False` for a deletion, which records only the old value.
         """
         return "new_value" in self.raw_data
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> AuditLogChange:
-        """Build an AuditLogChange from its decoded payload.
+        """Build a change from a Fluxer audit log change object.
 
         Args:
-            data: Audit log change object.
+            data: The audit log change object.
 
         Returns:
             The parsed change, with values passed through unchanged.
@@ -100,25 +94,32 @@ class AuditLogChange:
 
 @dataclass(slots=True)
 class AuditLogOptions:
-    """Action-specific details of an audit log entry; unused fields are None.
+    """Action-specific details of an audit log entry.
+
+    You get this from `AuditLogEntry.options`. Each action records only the
+    options Fluxer lists for it; every other field is `None`.
 
     Attributes:
-        channel_id: Channel the action happened in.
-        count: Number of entities affected.
-        delete_member_days: Days of inactivity used by a member prune.
-        delete_message_seconds: Seconds of messages deleted with a ban.
-        id: ID of the overwritten entity.
-        integration_type: Integration type.
-        message_id: Message the action targeted.
-        members_removed: Number of members removed by a prune.
-        role_name: Name of the role in a permission overwrite.
-        type: Type of the overwritten entity.
-        inviter_id: Account that created the invite.
-        max_age: Invite lifetime in seconds.
-        max_uses: Invite use limit.
-        temporary: Whether the invite grants temporary membership.
-        uses: Invite use count.
-        raw_data: Original payload; excluded from repr.
+        channel_id: The ID of the channel the action concerns.
+        count: The number of entities the action affected.
+        delete_member_days: The whole days of messages a ban deleted. Only on
+            older ban entries, which have no `delete_message_seconds`.
+        delete_message_seconds: The seconds of messages a ban deleted, present
+            when positive.
+        id: The ID of the role or member a permission overwrite applies to.
+        integration_type: The integration type. Fluxer never records it.
+        message_id: The ID of the message the action concerns.
+        members_removed: The number of memberships the action removed. Fluxer
+            never records it.
+        role_name: The name of the role when the entry was written.
+        type: The channel type, permission overwrite type or webhook type,
+            depending on the action.
+        inviter_id: The ID of the user who created the invite.
+        max_age: The invite lifetime in seconds.
+        max_uses: The maximum use count of the invite.
+        temporary: Whether the invite or bot membership is temporary.
+        uses: The invite use count. Fluxer never records it.
+        raw_data: The audit log options object. Hidden from `repr()`.
     """
 
     channel_id: int | None = None
@@ -140,10 +141,10 @@ class AuditLogOptions:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> AuditLogOptions:
-        """Build AuditLogOptions from its decoded payload.
+        """Build options from a Fluxer audit log options object.
 
         Args:
-            data: Audit log options object.
+            data: The audit log options object.
 
         Returns:
             The parsed options.
@@ -170,15 +171,19 @@ class AuditLogOptions:
 
 @dataclass(slots=True)
 class AuditLogWebhook:
-    """A webhook referenced by audit log entries.
+    """A webhook that audit log entries target, without its token.
+
+    You get these from `AuditLog.webhooks`, which lists only webhooks that still
+    exist.
 
     Attributes:
-        id: Webhook ID.
-        type: Webhook type.
-        guild_id: Guild the webhook belongs to, or None.
-        channel_id: Channel the webhook posts to, or None.
-        name: Webhook name.
-        avatar_hash: Avatar image hash, or None.
+        id: The ID of the webhook.
+        type: The webhook type as a raw integer: `1` incoming, `2` channel
+            follower.
+        guild_id: The ID of the guild the webhook is in, or `None`.
+        channel_id: The ID of the channel the webhook posts to, or `None`.
+        name: The name the webhook posts under.
+        avatar_hash: The hash of the webhook's avatar, or `None`.
     """
 
     id: int
@@ -190,10 +195,10 @@ class AuditLogWebhook:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> AuditLogWebhook:
-        """Build an AuditLogWebhook from its decoded payload.
+        """Build a webhook from a Fluxer audit log webhook object.
 
         Args:
-            data: Audit log webhook object.
+            data: The audit log webhook object.
 
         Returns:
             The parsed webhook.
@@ -210,18 +215,27 @@ class AuditLogWebhook:
 
 @dataclass(slots=True)
 class AuditLogEntry:
-    """Audit Log Entry data and behaviour.
+    """One change to a guild, recorded in its audit log.
+
+    You get these from `AuditLog.entries` (via `Guild.audit_logs()`) and the
+    `on_audit_log_entry_create` event.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        action_type: Action type used by this operation.
-        user_id: Identity of the user used by this operation.
-        target_id: Identity of the target used by this operation.
-        reason: Audit-log reason forwarded when the underlying operation supports it.
-        options: Action-specific details, when the action records any.
-        changes: Properties the action changed.
-        guild_id: The guild the entry belongs to, set on Guild Audit Log Entry Create.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        id: The ID of the entry.
+        action_type: The audit action as a raw integer (see "Audit actions" in
+            Fluxer's guild audit log documentation), or `None` when the
+            payload omits it.
+        user_id: The ID of the user who did the action. `0` is the system user,
+            for changes Fluxer made itself. `None` when the payload omits it.
+        target_id: The ID of the affected entity as a string, the invite code
+            for invite actions, or `None` (as for a message bulk delete).
+        reason: The reason given for the action, or `None`.
+        options: Action-specific details, or `None` when the action records
+            none.
+        changes: The fields the action changed. Empty when it changed none.
+        raw_data: The entry payload. Hidden from `repr()`.
+        guild_id: The ID of the guild the entry belongs to. Only set on entries
+            from the `on_audit_log_entry_create` event; `None` otherwise.
     """
 
     id: int
@@ -236,13 +250,14 @@ class AuditLogEntry:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> "AuditLogEntry":
-        """Build a AuditLogEntry from its decoded payload.
+        """Build an entry from a Fluxer guild audit log entry object.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The audit log entry object, or a Guild Audit Log Entry Create
+                payload.
 
         Returns:
-            A parsed AuditLogEntry instance.
+            The parsed entry.
         """
         return cls(
             id=int(data["id"]),
@@ -267,13 +282,14 @@ class AuditLogEntry:
 
 @dataclass(slots=True)
 class AuditLog:
-    """Audit Log data and behaviour.
+    """One page of a guild's audit log, from `Guild.audit_logs()`.
 
     Attributes:
-        entries: Entries used by this operation.
-        users: Accounts referenced by the entries.
-        webhooks: Webhooks referenced by the entries.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        entries: The audit log entries on this page.
+        users: Every user an entry was made by or refers to.
+        webhooks: The webhooks that webhook entries target and that still exist.
+        raw_data: The audit log response, including the `threads` list that
+            fluxer.py doesn't model. Hidden from `repr()`.
     """
 
     entries: list[AuditLogEntry]
@@ -285,14 +301,14 @@ class AuditLog:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> "AuditLog":
-        """Build a AuditLog from its decoded payload.
+        """Build an audit log page from a Fluxer guild audit log response.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind to the referenced users.
+            data: The guild audit log response object.
+            http: HTTP client bound to the referenced users.
 
         Returns:
-            A parsed AuditLog instance.
+            The parsed audit log page.
         """
         entries = data.get("audit_log_entries") or data.get("entries") or []
         return cls(

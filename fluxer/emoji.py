@@ -1,7 +1,4 @@
-"""Emoji helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Re-exports `Emoji`, the model for a guild's custom emoji."""
 
 from __future__ import annotations
 

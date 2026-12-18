@@ -81,7 +81,7 @@ async def test_command_completion_and_error_events(
     ]
     assert "Ignoring exception in command" not in caplog.text
 
-    # As in discord.py, a local handler runs first and on_command_error still
+    # Like the equivalent, a local handler runs first and on_command_error still
     # fires afterwards as the catch-all; both receive the wrapped error.
     seen.clear()
     await run("!handled")

@@ -1,6 +1,7 @@
-"""Snowflake, formatting, embed, and module-discovery utilities.
+"""Helper functions for snowflakes, times, Markdown, mentions and extensions.
 
-This module documents the existing implementation and its supported public surface.
+Covers snowflake and time conversion, Markdown and mention escaping, timestamp
+formatting and extension discovery.
 """
 
 from __future__ import annotations
@@ -23,11 +24,11 @@ FLUXER_EPOCH = 1420070400000
 def snowflake_to_datetime(snowflake: str | int) -> datetime:
     """Convert a Fluxer snowflake to its UTC creation time.
 
-    The timestamp uses 41 bits above the 22 worker/process/sequence bits and
-    is measured from the Fluxer epoch of 2015-01-01.
+    The timestamp is stored in the bits above the low 22 bits, in milliseconds
+    since the Fluxer epoch (2015-01-01T00:00:00Z, `FLUXER_EPOCH`).
 
     Args:
-        snowflake: Decimal snowflake whose timestamp should be decoded.
+        snowflake: The snowflake ID, as an integer or decimal string.
 
     Returns:
         A timezone-aware UTC datetime.
@@ -37,10 +38,12 @@ def snowflake_to_datetime(snowflake: str | int) -> datetime:
 
 
 def datetime_to_snowflake(dt: datetime) -> int:
-    """Build the lowest snowflake for a timestamp, suitable for pagination.
+    """Build the lowest snowflake for a point in time.
+
+    Useful as a `before`/`after` bound when paginating history by time.
 
     Args:
-        dt: Timestamp to encode; naive datetimes follow the local timezone.
+        dt: The time to encode. Naive datetimes are treated as local time.
 
     Returns:
         A snowflake with all worker, process, and sequence bits cleared.
@@ -51,25 +54,31 @@ def datetime_to_snowflake(dt: datetime) -> int:
 
 
 def utcnow() -> datetime:
-    """Return the current timezone-aware UTC timestamp.
+    """Return the current time as a timezone-aware UTC datetime.
+
+    Use this instead of `datetime.utcnow()`, which returns a naive datetime.
 
     Returns:
-        The current time with UTC timezone information.
+        The current time, with `tzinfo` set to UTC.
     """
     return datetime.now(timezone.utc)
 
 
 def parse_time(timestamp: str | None) -> datetime | None:
-    """Parse a Fluxer ISO8601 timestamp into an aware datetime.
+    """Parse an ISO 8601 timestamp from a Fluxer payload into an aware datetime.
 
     Fluxer writes UTC timestamps with a ``Z`` suffix, which
-    ``datetime.fromisoformat`` cannot read before Python 3.11.
+    `datetime.fromisoformat` can't read before Python 3.11. Timestamps without an
+    offset are taken as UTC.
 
     Args:
-        timestamp: ISO8601 string, or None.
+        timestamp: The ISO 8601 string, or `None`.
 
     Returns:
-        The aware datetime, or None when the timestamp is None or empty.
+        The timezone-aware datetime, or `None` when `timestamp` is `None` or empty.
+
+    Raises:
+        ValueError: `timestamp` isn't a valid ISO 8601 string.
     """
     if not timestamp:
         return None
@@ -102,18 +111,22 @@ _MARKDOWN_STOCK_REGEX = rf"(?P<markdown>[_\\~|\*`]|{_MARKDOWN_ESCAPE_COMMON})"
 
 
 def remove_markdown(text: str, *, ignore_links: bool = True) -> str:
-    """Remove recognised Markdown punctuation from text.
+    """Remove Markdown formatting characters from text.
+
+    Strips ``*``, ``_``, ``~``, ``|``, backticks and backslashes, block quote
+    markers and masked links.
 
     Args:
-        text: Text whose Markdown punctuation should be removed.
-        ignore_links: Preserve punctuation inside recognised links when true.
+        text: The text to clean.
+        ignore_links: Whether to leave URLs untouched, so underscores and other
+            characters inside them survive. Defaults to `True`.
 
     Returns:
-        Text with matching punctuation removed.
+        The text without Markdown characters.
 
     Note:
-        This is a pattern-based transformation, not a Markdown parser. It can
-        also remove punctuation that was intended as ordinary text.
+        This is pattern-based, not a Markdown parser, so it can also remove
+        characters that were meant literally.
     """
 
     def replacement(match: re.Match[str]) -> str:
@@ -129,15 +142,18 @@ def remove_markdown(text: str, *, ignore_links: bool = True) -> str:
 def escape_markdown(
     text: str, *, as_needed: bool = False, ignore_links: bool = True
 ) -> str:
-    """Escape recognised Markdown punctuation for literal display.
+    """Escape Markdown formatting characters so text displays literally.
 
     Args:
-        text: Text to protect from Markdown formatting.
-        as_needed: Escape paired formatting delimiters only where required.
-        ignore_links: Preserve recognised links when escaping all punctuation.
+        text: The text to escape.
+        as_needed: Whether to escape only characters that would actually format
+            something, such as a ``*`` that has a closing ``*``. When `False`
+            (the default), every formatting character is escaped.
+        ignore_links: Whether to leave URLs unescaped. Only used when `as_needed`
+            is `False`. Defaults to `True`.
 
     Returns:
-        Text containing backslash escapes for matching punctuation.
+        The text with formatting characters backslash-escaped.
     """
     if not as_needed:
 
@@ -158,22 +174,34 @@ def escape_markdown(
 
 
 TimestampStyle = Literal["t", "T", "d", "D", "f", "F", "s", "S", "R"]
+"""The styles `format_dt()` accepts for timestamp markup.
+
+``t``/``T`` short/long time, ``d``/``D`` short/long date, ``f``/``F`` short/long
+date and time, ``s``/``S`` short/long numeric date and time, and ``R`` relative
+time (such as "in 5 minutes").
+"""
 
 
 def format_dt(dt: datetime | float, /, style: TimestampStyle = "f") -> str:
-    """Format a timestamp using Fluxer's client-rendered timestamp notation.
+    """Format a time as ``<t:...>`` markup that each reader sees in their locale.
 
     Args:
-        dt: Datetime or Unix timestamp in seconds. Naive datetimes use local time.
-        style: Display style: t/T for time, d/D for date, f/F for date and time,
-            s/S for numeric date and time, or R for relative time.
+        dt: A datetime, or a Unix timestamp in seconds. Naive datetimes are
+            treated as local time.
+        style: How the client renders it: ``t``/``T`` short/long time,
+            ``d``/``D`` short/long date, ``f``/``F`` short/long date and time,
+            ``s``/``S`` short/long numeric date and time, ``R`` relative time
+            (such as "in 5 minutes"). Defaults to ``f``.
 
     Returns:
-        Timestamp markup rendered in each recipient's locale.
+        The markup, such as ``<t:1700000000:R>``.
 
     Example:
+        ```python
         from fluxer.utils import format_dt, utcnow
-        print(format_dt(utcnow(), style="R"))
+
+        await channel.send(f"Started {format_dt(utcnow(), style='R')}")
+        ```
     """
     if isinstance(dt, datetime):
         dt = dt.timestamp()
@@ -181,16 +209,21 @@ def format_dt(dt: datetime | float, /, style: TimestampStyle = "f") -> str:
 
 
 def search_directory(path: str) -> Iterator[str]:
-    """Yield importable module names below a directory in the working tree.
+    """Yield the dotted names of all modules in a directory, recursively.
+
+    The names can be passed to `Bot.load_extension()`. For example, with a
+    ``cogs/`` folder holding ``admin.py`` this yields ``"cogs.admin"``.
 
     Args:
-        path: Directory below the current working directory to inspect.
+        path: The directory, relative to (and inside) the current working
+            directory.
 
     Yields:
-        Dotted module names suitable for the existing extension loader.
+        Module names such as ``"cogs.admin"``; packages are searched recursively.
 
     Raises:
-        ValueError: The path is outside the working directory, missing, or not a directory.
+        ValueError: The path is outside the working directory, doesn't exist, or
+            isn't a directory.
     """
     relpath = os.path.relpath(path)  # relative and normalized
     if ".." in relpath:
@@ -219,18 +252,20 @@ def search_directory(path: str) -> Iterator[str]:
 
 
 def process_embed_args(kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Normalize singular and plural embed arguments for message requests.
+    """Turn the ``embed``/``embeds`` keyword arguments into request payload dicts.
+
+    A non-`None` ``embed`` is popped and replaces ``embeds`` with a one-item list.
+    Every `Embed` in ``embeds`` is converted to a dict; dicts are kept as they are.
 
     Args:
-        kwargs: Message options modified in place; a supplied singular embed
-            takes precedence over the plural embeds option.
+        kwargs: The message keyword arguments. Modified in place.
 
     Returns:
-        The same options mapping with rich-embed request dictionaries.
+        The same `kwargs` dict.
 
     Note:
-        Parsed Embed objects retain response metadata, but this conversion
-        omits fields that the server does not accept in rich-embed input.
+        Fields that Fluxer only sends back, and doesn't accept on input, are left
+        out of the request dicts.
     """
     # Handle singular 'embed' parameter
     if "embed" in kwargs:
@@ -254,16 +289,17 @@ def process_embed_args(kwargs: dict[str, Any]) -> dict[str, Any]:
 
 
 def escape_mentions(text: str) -> str:
-    """Prevent supported user, role, everyone, and here mentions from notifying.
+    """Break ``@everyone``, ``@here``, user and role mentions so they don't notify.
+
+    A zero-width space is inserted after the ``@``. Channel mentions are left
+    alone. To control notifications without changing the text, use
+    `AllowedMentions` instead.
 
     Args:
-        text: Text containing mention syntax to neutralize.
+        text: The text to escape.
 
     Returns:
-        Text with a zero-width character inserted in matching mentions.
-
-    Note:
-        Channel mentions are preserved.
+        The text with those mentions broken.
     """
     return re.sub(r"@(everyone|here|[!&]?[0-9]{17,20})", "@\u200b\\1", text)
 

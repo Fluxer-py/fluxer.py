@@ -70,7 +70,7 @@ async def test_hidden_commands_are_left_out_of_listings(
     assert "secret" not in listing and "admin" not in listing
     group = await help_text(bot, "!help tools")
     assert "ping" in group and "wipe" not in group
-    # Asking for a hidden command by name still shows its help, as in discord.py.
+    # Asking for a hidden command by name still shows its help, like the equivalent.
     assert "Secret command." in await help_text(bot, "!help secret")
     await bot.close()
 

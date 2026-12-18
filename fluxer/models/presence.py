@@ -1,4 +1,4 @@
-"""Presence sub-objects carried by Fluxer Presence Update dispatches."""
+"""Presence sub-objects of Fluxer Presence Update events, such as custom statuses."""
 
 from __future__ import annotations
 
@@ -11,13 +11,19 @@ from ..utils import _try_parse_time as parse_time
 
 @dataclass(slots=True)
 class CustomStatus:
-    """A user's custom status.
+    """A user's custom status: a short text with an optional emoji.
+
+    You get this from `GuildMember.custom_status` and
+    `RawPresenceUpdateEvent.custom_status`.
 
     Attributes:
-        text: Custom status text.
-        expires_at: When the custom status expires.
-        emoji_id: Custom emoji ID.
-        emoji_name: Unicode emoji, or the custom emoji's name.
+        text: The status text, or `None` when the status is only an emoji.
+        expires_at: When the custom status expires, in UTC, or `None` when it
+            doesn't expire.
+        emoji_id: The ID of the custom emoji, or `None` for a Unicode emoji or
+            no emoji.
+        emoji_name: The Unicode emoji, or the custom emoji's name. `None` when
+            there is no emoji.
         emoji_animated: Whether the custom emoji is animated.
     """
 
@@ -29,10 +35,10 @@ class CustomStatus:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> CustomStatus:
-        """Build a custom status from its decoded payload.
+        """Build a custom status from a Fluxer custom status object.
 
         Args:
-            data: Custom status object.
+            data: The custom status object.
 
         Returns:
             The parsed custom status.

@@ -2,7 +2,7 @@
 icon: lucide/square-library
 ---
 
-# Architecture Overview
+# Library overview
 
 !!! danger
     This documentation is a _Work in Progress_ and only meant to be used with the current [rework version](https://github.com/Fluxer-py/fluxer.py/tree/rework) of Fluxer.py, if you are not sure you're using it, you're probably using the stable 0.4.2 version and this docs might not work for  you.
@@ -24,7 +24,7 @@ collections, incomplete membership, HTTP snapshots, and command execution.
 
 ---
 
-# Data Models
+## Data Models
 
 `fluxer.py` provides strongly-typed models representing Fluxer entities:
 
@@ -83,7 +83,7 @@ Optional collections are empty when omitted. `raw_data` retains the original
 snapshot fields, including fields without typed properties. A snapshot contains
 only the fields supplied by Fluxer; it does not resolve a source message.
 
-## Embed timestamps
+### Embed timestamps
 
 `Embed.timestamp` is an aware `datetime`. Pass a `datetime` or an ISO8601
 string and the library normalises it; naive datetimes are taken as local time,
@@ -99,10 +99,10 @@ embed.timestamp = "2026-08-31T09:14:02.000Z"  # also accepted
 print(message.embeds[0].timestamp.year)  # datetime on received embeds
 ```
 
-## Allowed mentions
+### Allowed mentions
 
 `AllowedMentions` decides which mentions in a message's text notify anyone. It
-works as in discord.py: pass it per message, or set it once on the client and
+works like the equivalent: pass it per message, or set it once on the client and
 every message uses it. A per-message object only replaces the fields it sets.
 
 ```py
@@ -132,7 +132,7 @@ categories such as `@everyone`. When `users` or `roles` is a list, every
 category you did not set is turned off. Setting one to `True` next to a list,
 as in `AllowedMentions(everyone=True, users=[member])`, raises `ValueError`.
 
-## Message and attachment flags
+### Message and attachment flags
 
 `Message.flags` and `WebhookMessage.flags` expose `MessageFlags`. The boolean
 properties `suppress_embeds`, `suppress_notifications`, and `voice_message`
@@ -153,7 +153,32 @@ Use `int(model.flags)` or `model.flags.value` to read the complete mask,
 including bits without named properties. Attachment payload serialization
 still writes an integer mask.
 
-## Images and assets
+### Expiring attachment URLs
+
+When an instance signs attachment URLs, `Attachment.url` and `proxy_url` work
+for about a day. `Attachment.url_expires_at` tells you when, and is `None` when
+the URL is unsigned or never expires.
+
+`Attachment.read()`, `save()` and `to_file()` refresh a URL with less than an
+hour left before downloading it. To keep a URL around yourself, refresh it
+explicitly:
+
+```py
+attachment = message.attachments[0]
+await attachment.refresh()  # updates url and proxy_url in place
+print(attachment.url, attachment.url_expires_at)
+
+# URLs you stored earlier, up to any number (sent 50 per request)
+fresh = await client.refresh_attachment_urls(old_url, other_url)
+print(fresh[old_url])
+```
+
+The result maps each URL you passed to its new form; a URL Fluxer gives no new
+form for (for example one that isn't an attachment URL) maps to itself. GIFs and
+images in link embeds, including GIFs picked from Fluxer's GIF search, use
+`/external/` Media Proxy URLs that don't expire, so they never need refreshing.
+
+### Images and assets
 
 Images served by the Fluxer Media Proxy are exposed as `Asset` objects:
 `user.avatar`, `user.banner`, `member.display_avatar`, `member.guild_avatar`,
@@ -188,11 +213,11 @@ Attachments are not rebuilt from a hash. `attachment.read()`, `save()`, and
 
 ---
 
-# Channel permissions
+## Channel permissions
 
 Guild channels expose both effective permissions and individual overwrite
 records. These helpers use the guild data already bound to the channel and do
-not make hidden requests:
+not make hidden requests (more on the [Permissions](permissions.md) page):
 
 ``` py
 import fluxer
@@ -233,9 +258,10 @@ Use `channel.overwrites` for immutable typed records.
 
 ---
 
-# Voice
+## Voice
 
-Requires `fluxer.py[voice]` and ffmpeg
+Requires `fluxer.py[voice]` and ffmpeg (see [Installation](../getting-started/installation.md#optional-extras)).
+The [Voice](voice.md) page covers it in detail.
 
 ``` py
 import fluxer
@@ -251,12 +277,15 @@ async def play(ctx: commands.Context, channel_id: int, *, path: str):
         await vc.play_file(path)
 ```
 
-For background playback with an `after` callback:
+For background playback with an `after` callback, keep the voice client
+instead of using `async with`, which disconnects as soon as its block ends:
 
 ``` py
-async with await channel.connect(bot) as vc:
-    vc.play(fluxer.FFmpegPCMAudio("music.mp3"), after=lambda e: print("done"))
-    # bot continues handling commands while audio plays
+vc = await channel.connect(bot)
+await vc.play(fluxer.FFmpegPCMAudio("music.mp3"), after=lambda e: print("done"))
+# play() returns once playback starts; the bot keeps handling commands
+...
+await vc.disconnect()  # when you are done
 ```
 
 Pause and resume mid-playback:
@@ -283,18 +312,22 @@ Voice state data is cached from gateway events and can be read with
 
 ------------------------------------------------------------------------
 
-# Connections and presence
+## Connections and presence
 
 The client discovers REST, Gateway, media, and link services from the instance's
-`/.well-known/fluxer` document. The default origin is `https://fluxer.app`.
+`/.well-known/fluxer` document. The default origin is `https://fluxer.com`, so
+fluxer.py never hardcodes an API or Gateway host and follows Fluxer's own
+endpoint changes.
 Pass `instance_url="https://chat.example.org"` to connect to another instance.
 An explicit `api_url` is an already-versioned REST override; by itself it does
 not discover ancillary services or guess asset URLs.
 
 `Intents` is retained for compatibility. Fluxer does not use it to filter events,
-and explicitly passing a mask emits `DeprecationWarning`. Omit it in new code.
+and explicitly passing a mask emits `DeprecationWarning`. Omit it in new code;
+to receive fewer events, pass Gateway event names in `ignored_events=`.
 Use a string or `CustomActivity` for custom status; rich activities such as
-`Game`, `Streaming`, and `Spotify` cannot be published.
+`Game`, `Streaming`, and `Spotify` cannot be published. See the
+[Presence](presence.md) page.
 
 ```python
 await bot.change_presence(activity="Answering questions")
@@ -305,7 +338,7 @@ await bot.change_presence(activity=None)  # Clear the custom status.
 Edits distinguish omission from clearing: `await message.edit(embed=embed)`
 preserves text, while `await message.edit(content=None)` clears it. Channel
 history and pinned-message helpers return one page, not an unlimited traversal.
-History accepts 1?100 messages; pin cursors are ISO8601 pin timestamps.
+History accepts 1 to 100 messages; pin cursors are ISO8601 pin timestamps.
 
 The transport retains stable error codes, localized messages, and validation
 details. It distinguishes JSON, empty responses, and Slack's text response.
@@ -333,7 +366,7 @@ Voice requires `pip install fluxer.py[voice]`, plus FFmpeg for PCM file playback
 Voice clients retain the server-issued connection ID for cleanup; encrypted
 grants unsupported by this integration fail explicitly.
 
-# Exceptions
+## Exceptions
 
 All library exceptions inherit from:
 
@@ -345,6 +378,25 @@ Errors include:
 
 - `HTTPException`, `BadRequest`, `Unauthorized`, `Forbidden`, `NotFound`, and `RateLimited`
 - `GatewayException` and `GatewayNotConnected`
-- `LoginFailure` and connection-related failures
+- `LoginFailure`, which exists for compatibility but is not raised yet
+
+An `HTTPException` has `status`, `code`, `message` and `request_id`. When
+Fluxer rejects a field (`400 INVALID_FORM_BODY`), `errors` lists each failed
+check with its `path`, `code` and `message`, and the error text shows them, so
+a logged traceback says exactly what was wrong:
+
+```text
+fluxer.errors.BadRequest: 400 INVALID_FORM_BODY: Invalid form body. [content: STRING_LENGTH_INVALID - String length must be between 1 and 2000 characters.] (request ID: 7f3c...)
+```
+
+```py
+try:
+    await message.reply(text)
+except fluxer.BadRequest as error:
+    for problem in error.errors:
+        print(problem["path"], problem.get("code"), problem["message"])
+```
+
+Include the request ID when you report a problem to the instance.
 
 ---

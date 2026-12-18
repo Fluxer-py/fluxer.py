@@ -1,50 +1,52 @@
-"""Asynchronous webhook handles and retained adapter compatibility names.
+"""Re-exports the webhook models, plus placeholder adapter names.
 
-This module documents the existing implementation and its supported public surface.
+Webhook requests are made by the async methods on `Webhook` itself. The adapter
+classes only exist so imports written for older code keep working.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from .models.webhook import Webhook, WebhookMessage
+from .models.webhook import (
+    PartialWebhookChannel,
+    PartialWebhookGuild,
+    Webhook,
+    WebhookMessage,
+)
 
 
 class WebhookAdapter:
-    """Compatibility placeholder; async Webhook methods own the implemented transport.
+    """Placeholder base class kept so old adapter imports keep working.
 
-    Attributes:
-        __dict__: Instance namespace retained for compatibility; no platform fields are defined.
+    It does nothing. `Webhook` sends its requests through its own async methods, so
+    there is no adapter to pass.
     """
 
     pass
 
 
 class AsyncWebhookAdapter(WebhookAdapter):
-    """Compatibility adapter name without a separate adapter implementation.
-
-    Attributes:
-        __dict__: Instance namespace retained for compatibility; no platform fields are defined.
-    """
+    """Placeholder for the async adapter name; it has no behaviour of its own."""
 
     pass
 
 
 class RequestsWebhookAdapter(WebhookAdapter):
-    """Unsupported synchronous adapter retained for import compatibility.
+    """Placeholder for the synchronous adapter name, which fluxer.py doesn't support.
 
-    Construction raises RuntimeError; use the existing asynchronous webhook methods.
-
-    Attributes:
-        __dict__: Instance namespace retained for compatibility; no platform fields are defined.
+    Creating one raises `RuntimeError`. Use the async methods on `Webhook` instead.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        """Initialize the requests webhook adapter with the supplied configuration.
+        """Always raise, since synchronous webhooks aren't supported.
 
         Args:
-            *args: Positional arguments forwarded to the wrapped callback.
-            **kwargs: Additional options forwarded to the underlying operation.
+            *args: Ignored.
+            **kwargs: Ignored.
+
+        Raises:
+            RuntimeError: Always.
         """
         raise RuntimeError(
             "Synchronous RequestsWebhookAdapter is unsupported; use async Webhook methods instead"
@@ -54,6 +56,8 @@ class RequestsWebhookAdapter(WebhookAdapter):
 __all__ = (
     "Webhook",
     "WebhookMessage",
+    "PartialWebhookGuild",
+    "PartialWebhookChannel",
     "WebhookAdapter",
     "AsyncWebhookAdapter",
     "RequestsWebhookAdapter",

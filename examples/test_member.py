@@ -1,10 +1,11 @@
 """Test fetching guild member data including nicknames and roles.
 
-Usage:
+Usage (the token is read from the FLUXER_TOKEN environment variable):
     python examples/test_member.py <guild_id> <user_id>
 """
 
 import asyncio
+import os
 import sys
 
 from fluxer.http import HTTPClient
@@ -13,7 +14,7 @@ from fluxer.models.member import GuildMember
 
 async def main():
     """Fetch a guild member and print their nickname and roles."""
-    token = "bot_token"
+    token = os.environ["FLUXER_TOKEN"]
 
     if len(sys.argv) < 3:
         print("Usage: python examples/test_member.py <guild_id> <user_id>")

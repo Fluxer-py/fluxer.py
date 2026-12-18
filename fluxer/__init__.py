@@ -1,24 +1,31 @@
-"""Init helpers and public types for fluxer.py.
+"""fluxer.py: an async Python wrapper for the Fluxer API.
 
-This module documents the existing implementation and its supported public surface.
+The top-level package re-exports the client, the command framework's `Bot`, the
+models, enums, flags and errors, so most code only needs `import fluxer`.
 """
 
-__version__ = "0.5.0-alpha.6"
+__version__ = "0.5.0-alpha.7.dev0"
 __title__ = "fluxer.py"
 __author__ = "Emil"
 __license__ = "MIT"
 
 # Core classes
 from .client import Client
+from .shard import AutoShardedClient, ShardInfo
 from .ext.commands import Bot, when_mentioned_or, when_mentioned
 from .cog import Cog
 from .enums import (
     ChannelType,
     GatewayCloseCode,
     GatewayOpcode,
+    ForumLayoutType,
+    ForumOrderType,
     Intents,
+    MessageReferenceType,
+    MessageType,
     Permissions,
     Status,
+    WebhookType,
 )
 from .audit_logs import AuditLogEntry
 from .invite import Invite
@@ -35,7 +42,7 @@ from .raw_models import (
 )
 from .asset import Asset
 from .file import File
-from .flags import AttachmentFlags, MessageFlags
+from .flags import AttachmentFlags, ChannelFlags, MessageFlags
 from .fluxer_models import (
     SearchAuthorType,
     SearchContentType,
@@ -96,6 +103,7 @@ from .models import (
     MessageReference,
     MessageSnapshot,
     DeletedReferencedMessage,
+    CrosspostSourceGuild,
     PartialMessage,
     RawReactionActionEvent,
     RawReactionClearEmojiEvent,
@@ -104,6 +112,10 @@ from .models import (
     Role,
     ThreadMember,
     ThreadMetadata,
+    ForumTag,
+    ForumPostData,
+    ThreadSearchResult,
+    ThreadWithMessage,
     User,
     UserProfile,
     VoiceState,
@@ -137,6 +149,8 @@ __all__ = [
     # Client
     "Bot",
     "Client",
+    "AutoShardedClient",
+    "ShardInfo",
     "when_mentioned",
     "when_mentioned_or",
     "Cog",
@@ -145,6 +159,11 @@ __all__ = [
     "HTTPClient",
     # Enums
     "ChannelType",
+    "MessageReferenceType",
+    "MessageType",
+    "WebhookType",
+    "ForumLayoutType",
+    "ForumOrderType",
     "GatewayCloseCode",
     "GatewayOpcode",
     "Intents",
@@ -152,6 +171,7 @@ __all__ = [
     "Status",
     "AttachmentFlags",
     "MessageFlags",
+    "ChannelFlags",
     "PermissionOverwriteType",
     "SearchAuthorType",
     "SearchContentType",
@@ -191,6 +211,7 @@ __all__ = [
     "MessageReference",
     "MessageSnapshot",
     "DeletedReferencedMessage",
+    "CrosspostSourceGuild",
     "PartialMessage",
     "PermissionOverwrite",
     "PermissionOverwritePayload",
@@ -213,6 +234,10 @@ __all__ = [
     "SearchResult",
     "ThreadMember",
     "ThreadMetadata",
+    "ForumTag",
+    "ForumPostData",
+    "ThreadSearchResult",
+    "ThreadWithMessage",
     "User",
     "UserProfile",
     "VoiceState",

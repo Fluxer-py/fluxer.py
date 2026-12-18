@@ -1,7 +1,4 @@
-"""Core helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Commands, command groups, and the decorators for checks, cooldowns and hooks."""
 
 from __future__ import annotations
 
@@ -20,7 +17,6 @@ from .errors import (
     CheckFailure,
     CommandError,
     CommandInvokeError,
-    CommandNotFound,
     CommandOnCooldown,
     CommandRegistrationError,
     DisabledCommand,
@@ -38,31 +34,69 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
+def _takes_self(func: Callable[..., Any]) -> bool:
+    """Whether the callback's first parameter is a cog's `self`.
+
+    True for a plain function written in a class body (its qualified name has a
+    class part right before the function name) and for a function whose first
+    parameter is named `self`. A bound method already has `self` filled in.
+    """
+    if inspect.ismethod(func):
+        return False
+    parts = getattr(func, "__qualname__", "").split(".")
+    if len(parts) >= 2 and parts[-2] != "<locals>":
+        return True
+    first = next(iter(inspect.signature(func).parameters.values()), None)
+    return first is not None and first.name == "self"
+
+
+async def _report_errors(ctx: Context, step: Callable[[], Awaitable[Any]]) -> Any:
+    """Await `step`, marking the context failed and wrapping non-command errors."""
+    try:
+        return await step()
+    except CommandError:
+        ctx.command_failed = True
+        raise
+    except Exception as exc:
+        ctx.command_failed = True
+        raise CommandInvokeError(exc) from exc
+
+
 class Command:
-    """Async command callback, argument parsing, and invocation checks.
+    """A prefix command: a coroutine callback plus its name, checks and settings.
+
+    Create commands with the `command()` decorator (or `Bot.command()` /
+    `Group.command()`) rather than directly.
+
+    When the command runs, the callback receives the cog instance first if the
+    command belongs to a cog, then the `Context` (whatever its parameter is called),
+    then one converted value per remaining parameter. A keyword-only parameter
+    (after `*`) receives the rest of the message, and `*args` receives all
+    remaining arguments.
 
     Attributes:
-        name: Name.
-        aliases: Aliases.
-        help: Help.
-        brief: Brief.
-        description: Description.
-        enabled: Enabled.
-        hidden: Hidden.
-        callback: Async callable invoked by this command or task.
-        checks: Alternative conditions evaluated by the check decorator.
-        cog: Cog containing related commands and listeners.
-        parent: Owning group for this command.
-        error_handler: The local error handler registered with ``error()``, or None.
-        on_error: The local error handler; present only once one is registered,
-            so ``hasattr(command, "on_error")`` works as in discord.py.
-        before_invoke_hook: Before invoke hook used by this operation.
-        after_invoke_hook: After invoke hook used by this operation.
-        qualified_name: Return the name including the owning command groups.
-        signature: Return the user-facing command argument signature.
-        params: Return the command callback's inspected parameters.
-        clean_params: Return callback parameters excluding context and bound-instance arguments.
-        short_doc: Return the brief description or first line of command help.
+        name: The name the command is invoked with. Defaults to the callback's
+            function name.
+        aliases: Other names the command can be invoked with.
+        help: The long help text. Defaults to the callback's docstring, or an empty
+            string.
+        brief: A short description for the help listing, or `None` to use the first
+            line of `help`.
+        description: Text shown above the signature in the help for this command.
+        enabled: Whether the command can be invoked. When `False`, invoking it
+            raises `DisabledCommand`.
+        hidden: Whether the help command leaves this command out of listings.
+        callback: The coroutine function that runs the command.
+        checks: The checks that must all pass before the command runs. Each takes
+            the `Context` and returns a bool (or an awaitable bool).
+        cog: The cog the command belongs to, or `None`.
+        parent: The group this command is a subcommand of, or `None`.
+        on_error: The local error handler registered with `error()`. The attribute
+            only exists once a handler is registered, so
+            `hasattr(command, "on_error")` tells you whether there is one.
+        before_invoke_hook: The coroutine registered with `before_invoke()`, or
+            `None`.
+        after_invoke_hook: The coroutine registered with `after_invoke()`, or `None`.
     """
 
     name: str
@@ -76,11 +110,16 @@ class Command:
     on_error: Callable[..., Awaitable[Any]]
 
     def __init__(self, func: Callable[..., Awaitable[Any]], **attrs: Any) -> None:
-        """Initialize the command with the supplied configuration.
+        """Create a command from a coroutine function.
 
         Args:
-            func: Callable registered or applied by this helper.
-            **attrs: Attrs used by this operation.
+            func: The coroutine function to run.
+            **attrs: Command settings: `name`, `aliases`, `help`, `brief`,
+                `description`, `enabled` and `hidden`. Settings given here are never
+                overridden by a cog's `command_attrs`.
+
+        Raises:
+            TypeError: `func` is not a coroutine function.
         """
         if not inspect.iscoroutinefunction(func):
             raise TypeError("Commands must be coroutine functions")
@@ -103,15 +142,19 @@ class Command:
         )
         self.cog: Any = None
         self.parent: Group | None = None
-        self.before_invoke_hook: Callable[..., Awaitable[Any]] | None = None
-        self.after_invoke_hook: Callable[..., Awaitable[Any]] | None = None
+        self.before_invoke_hook: Callable[..., Awaitable[Any]] | None = getattr(
+            func, "__before_invoke__", None
+        )
+        self.after_invoke_hook: Callable[..., Awaitable[Any]] | None = getattr(
+            func, "__after_invoke__", None
+        )
 
     @property
     def error_handler(self) -> Callable[..., Awaitable[Any]] | None:
-        """The local error handler registered with ``error()``.
+        """The local error handler registered with `error()`, or `None`.
 
-        Returns:
-            The handler, or None when the command has none.
+        Setting it to a coroutine registers that handler; setting it to `None` removes
+        the current one.
         """
         return getattr(self, "on_error", None)
 
@@ -120,7 +163,7 @@ class Command:
         """Replace or remove the local error handler.
 
         Args:
-            handler: The new handler, or None to remove it.
+            handler: The new handler, or `None` to remove it.
         """
         if handler is not None:
             self.on_error = handler
@@ -128,7 +171,7 @@ class Command:
             del self.on_error
 
     def _apply_cog_settings(self, settings: dict[str, Any]) -> None:
-        """Apply a cog's ``command_attrs`` where this command set nothing itself."""
+        """Apply a cog's `command_attrs` where this command set nothing itself."""
         for key, value in settings.items():
             if key not in self._original_kwargs and hasattr(self, key):
                 setattr(self, key, value)
@@ -142,19 +185,39 @@ class Command:
 
     @property
     def qualified_name(self) -> str:
-        """Return the name including the owning command groups.
-
-        Returns:
-            The result of this operation.
-        """
+        """The full name, including parent group names, such as `"tag create"`."""
         return f"{self.parent.qualified_name} {self.name}" if self.parent else self.name
 
     @property
-    def signature(self) -> str:
-        """Return the user-facing command argument signature.
+    def parents(self) -> list[Group]:
+        """The groups this command is nested in, innermost first."""
+        chain: list[Group] = []
+        group = self.parent
+        while group is not None:
+            chain.append(group)
+            group = group.parent
+        return chain
 
-        Returns:
-            The result of this operation.
+    @property
+    def root_parent(self) -> Group | None:
+        """The outermost group this command is nested in, or `None` at top level."""
+        chain = self.parents
+        return chain[-1] if chain else None
+
+    @property
+    def full_parent_name(self) -> str:
+        """The parent group names, outermost first, such as `"tag edit"`.
+
+        An empty string for a top-level command.
+        """
+        return self.parent.qualified_name if self.parent else ""
+
+    @property
+    def signature(self) -> str:
+        """The argument usage shown in help, such as `<member> [reason]`.
+
+        Required parameters are shown in angle brackets and optional ones in square
+        brackets.
         """
         params = list(self.clean_params.values())
         return " ".join(
@@ -162,47 +225,40 @@ class Command:
             for p in params
         )
 
+    def _message_params(self) -> list[inspect.Parameter]:
+        """The callback's parameters after the cog's `self` and the context."""
+        params = list(inspect.signature(self.callback).parameters.values())
+        skipped = 2 if _takes_self(self.callback) else 1
+        return params[skipped:]
+
     @property
     def params(self) -> OrderedDict[str, inspect.Parameter]:
-        """Return the command callback's inspected parameters.
+        """The parameters filled from the message, by name.
 
-        Returns:
-            The result of this operation.
+        The cog's `self` and the context parameter are left out.
         """
-        return OrderedDict(inspect.signature(self.callback).parameters)
+        return OrderedDict((param.name, param) for param in self._message_params())
 
     @property
     def clean_params(self) -> OrderedDict[str, inspect.Parameter]:
-        """Return callback parameters excluding context and bound-instance arguments.
-
-        Returns:
-            The result of this operation.
-        """
-        params = list(self.params.values())
-        if self.cog is not None and params:
-            params = params[1:]
-        if params and params[0].name == "ctx":
-            params = params[1:]
-        return OrderedDict(
-            (param.name, param) for param in params if param.name not in {"self", "ctx"}
-        )
+        """The parameters filled from the message, by name. Same as `params`."""
+        return self.params
 
     @property
     def short_doc(self) -> str:
-        """Return the brief description or first line of command help.
-
-        Returns:
-            The result of this operation.
-        """
+        """The one-line help description: `brief`, or else the first line of `help`."""
         if self.brief is not None:
             return self.brief
         return self.help.splitlines()[0] if self.help else ""
 
     def copy(self) -> "Command":
-        """Copy.
+        """Return a copy of this command.
+
+        The copy has the same settings, checks, error handler and hooks, and its own
+        cooldown and concurrency state.
 
         Returns:
-            The result of this operation.
+            The new command.
         """
         copied = type(self)(
             self.callback,
@@ -222,25 +278,38 @@ class Command:
         self._copy_handlers(copied)
         return copied
 
-    def add_check(self, func: Check) -> None:
-        """Add check.
+    async def __call__(self, context: Context, /, *args: Any, **kwargs: Any) -> Any:
+        """Call the callback directly, as `ctx.invoke()` does.
+
+        Checks, cooldowns, argument conversion and hooks are skipped. The cog is
+        passed first when the command belongs to one.
 
         Args:
-            func: Callable registered or applied by this helper.
+            context: The context passed to the callback.
+            *args: Positional arguments passed after the context.
+            **kwargs: Keyword arguments passed to the callback.
 
         Returns:
-            None.
+            Whatever the callback returns.
+        """
+        if self.cog is not None:
+            return await self.callback(self.cog, context, *args, **kwargs)
+        return await self.callback(context, *args, **kwargs)
+
+    def add_check(self, func: Check) -> None:
+        """Add a check to this command.
+
+        Args:
+            func: A callable that takes the `Context` and returns a bool or an
+                awaitable bool.
         """
         self.checks.append(func)
 
     def remove_check(self, func: Check) -> None:
-        """Remove check.
+        """Remove a check from this command. Does nothing if it isn't registered.
 
         Args:
-            func: Callable registered or applied by this helper.
-
-        Returns:
-            None.
+            func: The check to remove.
         """
         try:
             self.checks.remove(func)
@@ -252,10 +321,9 @@ class Command:
     ) -> Callable[..., Awaitable[Any]]:
         """Register a coroutine as this command's local error handler.
 
-        The handler receives ``(ctx, error)``, or ``(self, ctx, error)`` when the
-        command belongs to a cog. It runs first, then the cog's
-        ``cog_command_error``, and finally the bot's ``on_command_error`` as the
-        catch-all, as in discord.py.
+        The handler receives `(ctx, error)`, or `(self, ctx, error)` when the command
+        belongs to a cog. It runs first, then the cog's `cog_command_error`, and finally
+        the bot's `on_command_error` as the catch-all, like the equivalent.
 
         Args:
             coro: The coroutine function to register.
@@ -264,7 +332,7 @@ class Command:
             The coroutine, unchanged, so the decorator can be stacked.
 
         Raises:
-            TypeError: If ``coro`` is not a coroutine function.
+            TypeError: `coro` is not a coroutine function.
         """
         if not inspect.iscoroutinefunction(coro):
             raise TypeError("The error handler must be a coroutine.")
@@ -272,21 +340,21 @@ class Command:
         return coro
 
     def has_error_handler(self) -> bool:
-        """Return whether a local error handler is registered.
+        """Check whether a local error handler is registered.
 
         Returns:
-            Whether ``error()`` registered a handler for this command.
+            `True` if `error()` registered a handler for this command.
         """
         return hasattr(self, "on_error")
 
     async def dispatch_error(self, ctx: Context, error: CommandError, /) -> None:
         """Run this command's error handlers for a failed invocation.
 
-        Calls the local handler, then the cog's ``cog_command_error`` when the cog
-        overrides it, and always dispatches ``on_command_error`` last.
+        Calls the local handler, then the cog's `cog_command_error` when the cog
+        overrides it, and always dispatches `on_command_error` last.
 
         Args:
-            ctx: Invocation context of the failed command.
+            ctx: The context of the failed command.
             error: The command error.
         """
         ctx.command_failed = True
@@ -307,80 +375,178 @@ class Command:
     def before_invoke(
         self, coro: Callable[..., Awaitable[Any]]
     ) -> Callable[..., Awaitable[Any]]:
-        """Register the coroutine run immediately before command execution.
+        """Register a coroutine to run just before the callback.
+
+        It runs after checks, cooldowns and argument parsing have passed, before the
+        cog's `cog_before_invoke` and the bot's `before_invoke` hook. It receives
+        the `Context`, or `(self, ctx)` when it is defined in a cog.
 
         Args:
-            coro: Coroutine function invoked by the task or command wrapper.
+            coro: The coroutine function to register.
 
         Returns:
-            The configured decorator or callback wrapper.
+            `coro`, unchanged.
+
+        Raises:
+            TypeError: `coro` is not a coroutine function.
         """
+        if not inspect.iscoroutinefunction(coro):
+            raise TypeError("The before-invoke hook must be a coroutine.")
         self.before_invoke_hook = coro
         return coro
 
     def after_invoke(
         self, coro: Callable[..., Awaitable[Any]]
     ) -> Callable[..., Awaitable[Any]]:
-        """Register the coroutine run after command execution.
+        """Register a coroutine to run after the callback.
+
+        It runs even when the callback raises (check `ctx.command_failed`), before
+        the cog's `cog_after_invoke` and the bot's `after_invoke` hook. It receives
+        the `Context`, or `(self, ctx)` when it is defined in a cog.
 
         Args:
-            coro: Coroutine function invoked by the task or command wrapper.
+            coro: The coroutine function to register.
 
         Returns:
-            The configured decorator or callback wrapper.
+            `coro`, unchanged.
+
+        Raises:
+            TypeError: `coro` is not a coroutine function.
         """
+        if not inspect.iscoroutinefunction(coro):
+            raise TypeError("The after-invoke hook must be a coroutine.")
         self.after_invoke_hook = coro
         return coro
 
+    async def _call_command_hook(
+        self, hook: Callable[..., Awaitable[Any]], ctx: Context
+    ) -> None:
+        if self.cog is not None and not inspect.ismethod(hook):
+            await hook(self.cog, ctx)
+        else:
+            await hook(ctx)
+
+    def _cog_overrides(self, name: str) -> bool:
+        overrides = getattr(self.cog, "_overrides_hook", None)
+        return bool(overrides and overrides(name))
+
+    async def _run_before_hooks(self, ctx: Context) -> None:
+        """Run the command's, the cog's and the bot's before-invoke hooks, in order."""
+        if self.before_invoke_hook is not None:
+            await self._call_command_hook(self.before_invoke_hook, ctx)
+        if self._cog_overrides("cog_before_invoke"):
+            await self.cog.cog_before_invoke(ctx)
+        if ctx.bot._before_invoke is not None:
+            await ctx.bot._before_invoke(ctx)
+
+    async def _run_after_hooks(self, ctx: Context) -> None:
+        """Run the command's, the cog's and the bot's after-invoke hooks, in order."""
+        if self.after_invoke_hook is not None:
+            await self._call_command_hook(self.after_invoke_hook, ctx)
+        if self._cog_overrides("cog_after_invoke"):
+            await self.cog.cog_after_invoke(ctx)
+        if ctx.bot._after_invoke is not None:
+            await ctx.bot._after_invoke(ctx)
+
     async def can_run(self, ctx: Context) -> bool:
-        """Evaluate the configured checks for this invocation.
+        """Check whether the command can run: `enabled`, then every check.
+
+        A disabled command raises `DisabledCommand` before any check runs. Then the
+        bot's global checks, the cog's `cog_check` and this command's checks run in
+        that order and stop at the first failure. `ctx.command` is this command while
+        they run and is put back afterwards, so checks called from the help command
+        see the command being checked. Cooldowns are not considered.
 
         Args:
-            ctx: Command invocation context, including the author, channel, and guild.
+            ctx: The invocation context.
 
         Returns:
-            Whether the documented condition holds for the current state.
-        """
-        if not await ctx.bot.can_run(ctx):
-            raise CheckFailure(
-                f"The global check functions for command {self.qualified_name} failed."
-            )
-        for predicate in self.checks:
-            if not await _maybe_await(predicate(ctx)):
-                raise CheckFailure("A command check failed")
-        return True
+            `True` when every check passes.
 
-    async def prepare(self, ctx: Context) -> None:
-        """Prepare arguments, checks, and cooldown state for command invocation.
-
-        Args:
-            ctx: Command invocation context, including the author, channel, and guild.
-
-        Returns:
-            None.
+        Raises:
+            DisabledCommand: The command is disabled.
+            CheckFailure: A global check, the cog check or a command check returned a
+                false value.
+            CommandError: A check raised a command error of its own, such as
+                `MissingPermissions`.
         """
         if not self.enabled:
             raise DisabledCommand(f"{self.qualified_name} is disabled")
+        previous = ctx.command
+        ctx.command = self
+        try:
+            if not await ctx.bot.can_run(ctx):
+                raise CheckFailure(
+                    f"The global check functions for command {self.qualified_name} "
+                    "failed."
+                )
+            local_checks: list[Check] = list(self.checks)
+            if self._cog_overrides("cog_check"):
+                local_checks.insert(0, self.cog.cog_check)
+            for predicate in local_checks:
+                if not await _maybe_await(predicate(ctx)):
+                    raise CheckFailure(
+                        f"The check functions for command {self.qualified_name} failed."
+                    )
+            return True
+        finally:
+            ctx.command = previous
+
+    async def prepare(self, ctx: Context) -> None:
+        """Get everything ready for the callback.
+
+        In order: `can_run()` (the enabled flag and the checks), a concurrency
+        slot, the cooldown, argument parsing and the before-invoke hooks. If a step
+        after taking the slot fails, the slot is given back.
+
+        Args:
+            ctx: The invocation context.
+
+        Raises:
+            DisabledCommand: The command is disabled.
+            CheckFailure: A check failed.
+            MaxConcurrencyReached: The concurrency limit is reached and doesn't wait.
+            CommandOnCooldown: The command is on cooldown for this bucket.
+            UserInputError: An argument is missing or couldn't be converted.
+        """
+        ctx.command = self
         await self.can_run(ctx)
-        retry_after = self._buckets.update_rate_limit(ctx.message)
-        if retry_after:
-            raise CommandOnCooldown(self._buckets, retry_after)
         if self._max_concurrency is not None:
             await self._max_concurrency.acquire(ctx.message)
+        try:
+            retry_after = self._buckets.update_rate_limit(ctx.message)
+            if retry_after:
+                raise CommandOnCooldown(self._buckets, retry_after)
+            await self._parse_arguments(ctx)
+            await self._run_before_hooks(ctx)
+        except BaseException:
+            await self._release_concurrency(ctx)
+            raise
+
+    async def _release_concurrency(self, ctx: Context) -> None:
+        if self._max_concurrency is not None:
+            await self._max_concurrency.release(ctx.message)
+
+    async def _run_callback(self, ctx: Context) -> Any:
+        """Run the prepared callback, then the after hooks, then free the slot."""
+        try:
+            try:
+                return await self.callback(*ctx.args, **ctx.kwargs)
+            except Exception:
+                ctx.command_failed = True
+                raise
+            finally:
+                await self._run_after_hooks(ctx)
+        finally:
+            await self._release_concurrency(ctx)
 
     async def _parse_arguments(self, ctx: Context) -> None:
-        params = list(inspect.signature(self.callback).parameters.values())
+        params = self._message_params()
         try:
             type_hints = get_type_hints(self.callback)
         except Exception:
             type_hints = {}
-        call_args: list[Any] = []
-        if self.cog is not None:
-            call_args.append(self.cog)
-            params = params[1:]
-        if params and params[0].name == "ctx":
-            call_args.append(ctx)
-            params = params[1:]
+        call_args: list[Any] = [ctx] if self.cog is None else [self.cog, ctx]
         if ctx.view is None:
             raise RuntimeError("Command context is missing a parser view")
         view: StringView = ctx.view
@@ -395,7 +561,10 @@ class Command:
                         break
                     values.append(
                         await run_converter(
-                            ctx, type_hints.get(param.name, param.annotation), arg
+                            ctx,
+                            type_hints.get(param.name, param.annotation),
+                            arg,
+                            param,
                         )
                     )
                 call_args.extend(values)
@@ -407,7 +576,7 @@ class Command:
                     raise MissingRequiredArgument(param)
                 if rest:
                     call_kwargs[param.name] = await run_converter(
-                        ctx, type_hints.get(param.name, param.annotation), rest
+                        ctx, type_hints.get(param.name, param.annotation), rest, param
                     )
                 continue
 
@@ -421,7 +590,7 @@ class Command:
                         break
                     try:
                         values.append(
-                            await run_converter(ctx, converter.converter, arg)
+                            await run_converter(ctx, converter.converter, arg, param)
                         )
                     except Exception:
                         view.index = old
@@ -435,70 +604,107 @@ class Command:
                     raise MissingRequiredArgument(param)
                 call_args.append(param.default)
             else:
-                call_args.append(await run_converter(ctx, converter, arg))
+                call_args.append(await run_converter(ctx, converter, arg, param))
 
         ctx.args = call_args
         ctx.kwargs = call_kwargs
 
     async def invoke(self, ctx: Context) -> Any:
-        """Invoke the selected command with its parsed context.
+        """Run the command: checks, cooldowns, argument parsing, hooks and the callback.
+
+        Order: `prepare()` (checks, concurrency, cooldown, parsing, then the
+        command's, cog's and bot's before-invoke hooks), the callback, then the
+        command's, cog's and bot's after-invoke hooks, which run even if the
+        callback fails.
 
         Args:
-            ctx: Command invocation context, including the author, channel, and guild.
+            ctx: The invocation context. Its `view` must be positioned after the
+                command name.
 
         Returns:
-            The result of this operation.
+            Whatever the callback returns.
+
+        Raises:
+            CommandError: Any command error from the steps above, such as
+                `CheckFailure` or `MissingRequiredArgument`.
+            CommandInvokeError: The callback, a check or a hook raised an exception
+                that isn't a `CommandError`.
         """
         ctx.command = self
-        acquired = self._max_concurrency is not None
-        try:
+        ctx._mark_arguments_start()
+
+        async def run() -> Any:
             await self.prepare(ctx)
-            await self._parse_arguments(ctx)
-            if ctx.bot._before_invoke:
-                await ctx.bot._before_invoke(ctx)
-            if self.before_invoke_hook:
-                await self.before_invoke_hook(ctx)
-            result = await self.callback(*ctx.args, **ctx.kwargs)
-            if self.after_invoke_hook:
-                await self.after_invoke_hook(ctx)
-            if ctx.bot._after_invoke:
-                await ctx.bot._after_invoke(ctx)
-            return result
-        except CommandError:
+            return await self._run_callback(ctx)
+
+        return await _report_errors(ctx, run)
+
+    async def _run_unchecked(self, ctx: Context, *, call_hooks: bool) -> Any:
+        """Run the callback with the parsed arguments, skipping checks and cooldowns.
+
+        Errors propagate unchanged. With `call_hooks`, the after hooks run even when
+        the callback fails.
+        """
+        try:
+            return await self.callback(*ctx.args, **ctx.kwargs)
+        except Exception:
             ctx.command_failed = True
             raise
-        except Exception as exc:
-            ctx.command_failed = True
-            raise CommandInvokeError(exc) from exc
         finally:
-            if acquired and self._max_concurrency:
-                await self._max_concurrency.release(ctx.message)
+            if call_hooks:
+                await self._run_after_hooks(ctx)
+
+    async def reinvoke(self, ctx: Context, /, *, call_hooks: bool = False) -> Any:
+        """Run the command again without its checks, cooldowns or error handlers.
+
+        The arguments are parsed again from `ctx.view`, which must be positioned
+        after the command name. `Context.reinvoke()` positions it for you, so call
+        that instead of this in most cases.
+
+        Unlike `invoke()`, the enabled flag, checks, cooldowns and concurrency limit
+        are skipped, nothing goes to the error handlers, and an exception from the
+        callback is raised as it is instead of wrapped in `CommandInvokeError`.
+
+        Args:
+            ctx: The invocation context.
+            call_hooks: Whether to run the command's, cog's and bot's before-invoke
+                and after-invoke hooks around the callback.
+
+        Returns:
+            Whatever the callback returns.
+
+        Raises:
+            UserInputError: An argument is missing or couldn't be converted.
+            Exception: Whatever the callback or a hook raises.
+        """
+        ctx.command = self
+        ctx._mark_arguments_start()
+        await self._parse_arguments(ctx)
+        if call_hooks:
+            await self._run_before_hooks(ctx)
+        return await self._run_unchecked(ctx, call_hooks=call_hooks)
 
 
 class GroupMixin:
-    """Registration and lookup shared by bot and group command containers.
+    """Registration and lookup of commands, shared by `Bot` and `Group`.
 
     Attributes:
-        all_commands: All commands used by this operation.
-        commands: Commands.
-        case_insensitive: Whether invocation names are compared without case.
+        all_commands: Every registered command keyed by name and by each alias, so
+            a command with aliases appears more than once. Keys are case-folded
+            when `case_insensitive` is on.
     """
 
     def __init__(self) -> None:
-        """Initialize the group mixin with the supplied configuration.
-
-        Note:
-            Further behaviour is defined by the methods on this instance.
-        """
+        """Create an empty command registry."""
         self.all_commands: OrderedDict[str, Command] = OrderedDict()
         self._case_insensitive: bool = False
 
     @property
     def case_insensitive(self) -> bool:
-        """Return whether command lookup ignores letter case.
+        """Whether command names and aliases are matched without regard to case.
 
-        Returns:
-            Whether command names are compared without case.
+        Setting it applies the rule to nested groups too, and raises
+        `CommandRegistrationError` if two existing names would then clash.
         """
         return self._case_insensitive
 
@@ -510,7 +716,7 @@ class GroupMixin:
             value: Whether command names should ignore letter case.
 
         Raises:
-            CommandRegistrationError: Existing declarations would collide.
+            CommandRegistrationError: Existing names would collide.
         """
         enabled = bool(value)
         self._validate_case_rule(enabled)
@@ -571,21 +777,15 @@ class GroupMixin:
 
     @property
     def commands(self) -> list[Command]:
-        """Commands.
-
-        Returns:
-            The result of this operation.
-        """
+        """The unique registered commands, each listed once."""
         return list(dict.fromkeys(self.all_commands.values()))
 
     def add_command(self, command: Command) -> None:
-        """Register a command after checking its name and aliases.
+        """Register a command under its name and aliases.
 
         Args:
-            command: Command to resolve, invoke, or display.
-
-        Returns:
-            None.
+            command: The command to add. Added to a group, its `parent` becomes that
+                group.
 
         Raises:
             CommandRegistrationError: A name or alias is already registered.
@@ -599,13 +799,13 @@ class GroupMixin:
             self.all_commands[self._command_key(name)] = command
 
     def remove_command(self, name: str) -> Command | None:
-        """Remove command.
+        """Unregister a command and all its aliases.
 
         Args:
-            name: Name to assign or resolve in this operation.
+            name: The name or an alias of the command.
 
         Returns:
-            The result of this operation.
+            The removed command, or `None` if no command had that name.
         """
         command = self.all_commands.get(self._command_key(name))
         if command:
@@ -615,13 +815,16 @@ class GroupMixin:
         return command
 
     def get_command(self, name: str) -> Command | None:
-        """Get command.
+        """Find a command by name or alias.
+
+        Subcommands can be reached with a space-separated path, such as
+        `"tag create"`.
 
         Args:
-            name: Name to assign or resolve in this operation.
+            name: The command name or path.
 
         Returns:
-            The requested command, or None when no matching value is available.
+            The command, or `None` if it isn't found.
         """
         current: Command | None = None
         mapping: GroupMixin = self
@@ -634,10 +837,10 @@ class GroupMixin:
         return current
 
     def walk_commands(self) -> list[Command]:
-        """Walk commands.
+        """Return every command, including the subcommands of groups, recursively.
 
         Returns:
-            The result of this operation.
+            The commands, each group followed by its subcommands.
         """
         out: list[Command] = []
         for command in self.commands:
@@ -649,14 +852,14 @@ class GroupMixin:
     def command(
         self, *args: Any, **kwargs: Any
     ) -> Callable[[Callable[..., Awaitable[Any]]], Command]:
-        """Command.
+        """A decorator that creates a command and registers it here.
 
         Args:
-            *args: Positional arguments forwarded to the wrapped callback.
-            **kwargs: Additional options forwarded to the underlying operation.
+            *args: Positional arguments for `command()`, such as the name.
+            **kwargs: Keyword arguments for `command()`, such as `aliases` or `cls`.
 
         Returns:
-            The configured decorator or callback wrapper.
+            A decorator that turns a coroutine function into a registered `Command`.
         """
 
         def decorator(func: Callable[..., Awaitable[Any]]) -> Command:
@@ -669,14 +872,15 @@ class GroupMixin:
     def group(
         self, *args: Any, **kwargs: Any
     ) -> Callable[[Callable[..., Awaitable[Any]]], "Group"]:
-        """Group.
+        """A decorator that creates a command group and registers it here.
 
         Args:
-            *args: Positional arguments forwarded to the wrapped callback.
-            **kwargs: Additional options forwarded to the underlying operation.
+            *args: Positional arguments for `group()`, such as the name.
+            **kwargs: Keyword arguments for `group()`, such as `aliases` or
+                `invoke_without_command`.
 
         Returns:
-            The configured decorator or callback wrapper.
+            A decorator that turns a coroutine function into a registered `Group`.
         """
 
         def decorator(func: Callable[..., Awaitable[Any]]) -> Group:
@@ -688,53 +892,44 @@ class GroupMixin:
 
 
 class Group(GroupMixin, Command):
-    """Command that owns subcommands and their invocation policy.
+    """A command that has subcommands.
+
+    When invoked, the word after the group name is looked up among its subcommands.
+
+    - With `invoke_without_command=False` (the default), the group is prepared
+      (checks, cooldown, arguments, hooks) and its callback runs first, then the
+      matched subcommand, if any. `ctx.invoked_subcommand` tells the callback
+      whether one will run.
+    - With `invoke_without_command=True`, a matched subcommand runs on its own,
+      without the group's checks or callback. The group's callback runs only when
+      no subcommand matches.
 
     Attributes:
-        all_commands: All commands used by this operation.
-        commands: Commands.
-        name: Name.
-        aliases: Aliases.
-        help: Help.
-        brief: Brief.
-        description: Description.
-        enabled: Enabled.
-        hidden: Hidden.
-        callback: Async callable invoked by this command or task.
-        checks: Alternative conditions evaluated by the check decorator.
-        cog: Cog containing related commands and listeners.
-        parent: Owning group for this command.
-        error_handler: The local error handler registered with ``error()``, or None.
-        on_error: The local error handler; present only once one is registered,
-            so ``hasattr(command, "on_error")`` works as in discord.py.
-        before_invoke_hook: Before invoke hook used by this operation.
-        after_invoke_hook: After invoke hook used by this operation.
-        qualified_name: Return the name including the owning command groups.
-        signature: Return the user-facing command argument signature.
-        params: Return the command callback's inspected parameters.
-        clean_params: Return callback parameters excluding context and bound-instance arguments.
-        short_doc: Return the brief description or first line of command help.
-        invoke_without_command: Invoke without command.
+        invoke_without_command: Whether the group's callback runs only when no
+            subcommand matches.
     """
 
     invoke_without_command: bool
 
     def __init__(self, func: Callable[..., Awaitable[Any]], **attrs: Any) -> None:
-        """Initialize the group with the supplied configuration.
+        """Create a group from a coroutine function.
 
         Args:
-            func: Callable registered or applied by this helper.
-            **attrs: Attrs used by this operation.
+            func: The coroutine function run when the group itself is invoked.
+            **attrs: Command settings as for `Command`, plus `invoke_without_command`.
+
+        Raises:
+            TypeError: `func` is not a coroutine function.
         """
         GroupMixin.__init__(self)
         Command.__init__(self, func, **attrs)
         self.invoke_without_command = attrs.get("invoke_without_command", False)
 
     def copy(self) -> "Group":
-        """Copy.
+        """Return a copy of this group and copies of all its subcommands.
 
         Returns:
-            The result of this operation.
+            The new group.
         """
         copied = type(self)(
             self.callback,
@@ -758,42 +953,125 @@ class Group(GroupMixin, Command):
         return copied
 
     async def invoke(self, ctx: Context) -> Any:
-        """Invoke the selected command with its parsed context.
+        """Run the group's callback and/or the matching subcommand.
+
+        Sets `ctx.subcommand_passed` (the word after the group name) and
+        `ctx.invoked_subcommand` (the matching subcommand, or `None`) before the
+        group's callback runs. See the class description for the order.
 
         Args:
-            ctx: Command invocation context, including the author, channel, and guild.
+            ctx: The invocation context. Its `view` must be positioned after the group
+                name.
 
         Returns:
-            The result of this operation.
+            Whatever the subcommand returns, or the group callback's result when no
+            subcommand ran.
+
+        Raises:
+            CommandError: The group or the subcommand failed; see
+                `Command.invoke()`.
         """
         if ctx.view is None:
             raise RuntimeError("Command context is missing a parser view")
         view = ctx.view
+        group_runs_first = not self.invoke_without_command
+        ctx.command = self
+        ctx._mark_arguments_start()
+        if group_runs_first:
+            await _report_errors(ctx, lambda: self.prepare(ctx))
+
         view.skip_ws()
-        old = view.index
+        word_start = view.index
         trigger = view.get_word()
-        subcommand = self.all_commands.get(self._command_key(trigger))
+        subcommand = (
+            self.all_commands.get(self._command_key(trigger)) if trigger else None
+        )
+        ctx.subcommand_passed = trigger or None
+        ctx.invoked_subcommand = subcommand
+
+        result: Any = None
+        if group_runs_first:
+            ctx.command = self
+            result = await _report_errors(ctx, lambda: self._run_callback(ctx))
         if subcommand is not None:
-            subcommand.parent = self
+            ctx.invoked_parents.append(ctx.invoked_with or self.name)
+            ctx.invoked_with = trigger
             return await subcommand.invoke(ctx)
-        view.index = old
-        if self.invoke_without_command:
-            return await super().invoke(ctx)
-        raise CommandNotFound(trigger)
+        if group_runs_first:
+            return result
+        view.index = word_start
+        return await super().invoke(ctx)
+
+    async def reinvoke(self, ctx: Context, /, *, call_hooks: bool = False) -> Any:
+        """Run the group and/or the matching subcommand again, without checks.
+
+        Follows the same order as `invoke()`, but skips the enabled flag, checks,
+        cooldowns, concurrency limits and error handlers, like
+        `Command.reinvoke()`.
+
+        Args:
+            ctx: The invocation context. Its `view` must be positioned after the group
+                name.
+            call_hooks: Whether to run the before-invoke and after-invoke hooks
+                around each callback that runs.
+
+        Returns:
+            Whatever the subcommand returns, or the group callback's result when no
+            subcommand ran.
+
+        Raises:
+            UserInputError: An argument is missing or couldn't be converted.
+            Exception: Whatever a callback or a hook raises.
+        """
+        if ctx.view is None:
+            raise RuntimeError("Command context is missing a parser view")
+        view = ctx.view
+        group_runs_first = not self.invoke_without_command
+        ctx.command = self
+        ctx._mark_arguments_start()
+        if group_runs_first:
+            await self._parse_arguments(ctx)
+            if call_hooks:
+                await self._run_before_hooks(ctx)
+
+        view.skip_ws()
+        word_start = view.index
+        trigger = view.get_word()
+        subcommand = (
+            self.all_commands.get(self._command_key(trigger)) if trigger else None
+        )
+        ctx.subcommand_passed = trigger or None
+        ctx.invoked_subcommand = subcommand
+
+        result: Any = None
+        if group_runs_first:
+            result = await self._run_unchecked(ctx, call_hooks=call_hooks)
+        if subcommand is not None:
+            ctx.invoked_parents.append(ctx.invoked_with or self.name)
+            ctx.invoked_with = trigger
+            return await subcommand.reinvoke(ctx, call_hooks=call_hooks)
+        if group_runs_first:
+            return result
+        view.index = word_start
+        return await super().reinvoke(ctx, call_hooks=call_hooks)
 
 
 def command(
     name: str | None = None, cls: type[Command] | None = None, **attrs: Any
 ) -> Callable[[Callable[..., Awaitable[Any]]], Command]:
-    """Command.
+    """A decorator that turns a coroutine function into a `Command`.
+
+    The command still has to be registered with `Bot.add_command()`, or defined in a
+    cog. Use `Bot.command()` to create and register in one step.
 
     Args:
-        cls: Command subclass to construct; omission uses Command.
-        name: Name to assign or resolve in this operation.
-        **attrs: Attrs used by this operation.
+        name: The command name. Defaults to the function name.
+        cls: The class to create, `Command` by default.
+        **attrs: Command settings, such as `aliases`, `help`, `brief`,
+            `description`, `enabled` and `hidden`.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that returns the new command.
     """
 
     def decorator(func: Callable[..., Awaitable[Any]]) -> Command:
@@ -806,26 +1084,33 @@ def command(
 def group(
     name: str | None = None, **attrs: Any
 ) -> Callable[[Callable[..., Awaitable[Any]]], Group]:
-    """Group.
+    """A decorator that turns a coroutine function into a `Group`.
 
     Args:
-        name: Name to assign or resolve in this operation.
-        **attrs: Attrs used by this operation.
+        name: The group name. Defaults to the function name.
+        **attrs: Group settings, such as `aliases` or `invoke_without_command`.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that returns the new group.
     """
     return command(name=name, cls=Group, **attrs)  # type: ignore[return-value]
 
 
 def check(predicate: Check) -> Callable[[Any], Any]:
-    """Register a condition that must pass before command invocation.
+    """A decorator that adds a check to a command.
+
+    The predicate receives the `Context` and returns a bool, or an awaitable bool.
+    It can be applied above or below the command decorator.
+
+    If the predicate returns a false value, `CheckFailure` is raised. If it raises a
+    `CommandError` (such as `MissingPermissions`), that error is reported as is;
+    any other exception is wrapped in `CommandInvokeError`.
 
     Args:
-        predicate: Condition used to accept an item or permit execution.
+        predicate: The check function.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check and returns the command or function.
     """
 
     def decorator(func: Any) -> Any:
@@ -841,13 +1126,18 @@ def check(predicate: Check) -> Callable[[Any], Any]:
 
 
 def check_any(*checks: Check) -> Callable[[Any], Any]:
-    """Accept an invocation when at least one supplied check passes.
+    """A decorator that passes if at least one of the given checks passes.
+
+    Exceptions raised by the individual checks are ignored.
+
+    Raises `CheckFailure` when every check fails.
 
     Args:
-        *checks: Alternative conditions evaluated by the check decorator.
+        *checks: Check predicates, taking the `Context` and returning a bool or an
+            awaitable bool.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the combined check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -885,13 +1175,20 @@ async def _member_has_role(
 
 
 def has_role(item: int | str) -> Callable[[Any], Any]:
-    """Require a guild member to hold the specified role name or ID.
+    """A decorator that requires the author to have a role.
+
+    The author's member and the guild's roles are fetched over HTTP on every
+    invocation.
+
+    Raises `CheckFailure` when the author lacks the role or the command is used in a
+    direct message.
 
     Args:
-        item: Role name or ID required by this check.
+        item: The role ID (`int`), or the role name or ID as a string. Names are
+            matched exactly, including case.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -901,13 +1198,16 @@ def has_role(item: int | str) -> Callable[[Any], Any]:
 
 
 def has_any_role(*items: int | str) -> Callable[[Any], Any]:
-    """Require a guild member to hold at least one specified role.
+    """A decorator that requires the author to have at least one of several roles.
+
+    Works like `has_role()`. Raises `CheckFailure` when the author has none of the
+    roles or the command is used in a direct message.
 
     Args:
-        *items: Alternative role names or IDs accepted by this check.
+        *items: Role IDs (`int`), or role names or IDs as strings.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -949,13 +1249,22 @@ async def _check_fluxer_permissions(
 
 
 def has_permissions(**perms: bool) -> Callable[[Any], Any]:
-    """Check the caller's effective permissions after channel overwrites.
+    """A decorator that requires the author to have permissions in the channel.
+
+    Permissions are computed from the author's roles and the channel's permission
+    overwrites, using the guild, member, roles and channel fetched over HTTP on every
+    invocation.
+
+    Raises `MissingPermissions` listing every failing permission, or `CheckFailure`
+    when the command is used in a direct message.
 
     Args:
-        **perms: Permission names and required boolean values; unknown names are rejected.
+        **perms: Permission names set to `True` (must have) or `False` (must not
+            have), for example `manage_messages=True`. Unknown names raise
+            `ValueError` when the check runs, reported as `CommandInvokeError`.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -965,13 +1274,18 @@ def has_permissions(**perms: bool) -> Callable[[Any], Any]:
 
 
 def has_guild_permissions(**perms: bool) -> Callable[[Any], Any]:
-    """Check the caller's guild role permissions without channel overwrites.
+    """A decorator that requires the author to have guild-wide permissions.
+
+    Like `has_permissions()`, but channel overwrites are ignored.
+
+    Raises `MissingPermissions`, or `CheckFailure` in a direct message.
 
     Args:
-        **perms: Permission names and required boolean values; unknown names are rejected.
+        **perms: Permission names set to `True` (must have) or `False` (must not
+            have). Unknown names raise `ValueError` when the check runs.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -983,13 +1297,19 @@ def has_guild_permissions(**perms: bool) -> Callable[[Any], Any]:
 
 
 def bot_has_permissions(**perms: bool) -> Callable[[Any], Any]:
-    """Check the bot member's effective channel permissions.
+    """A decorator that requires the bot to have permissions in the channel.
+
+    Like `has_permissions()`, but for the bot's own member.
+
+    Raises `MissingPermissions` (not `BotMissingPermissions`), or `CheckFailure` in
+    a direct message or before the bot has logged in.
 
     Args:
-        **perms: Permission names and required boolean values; unknown names are rejected.
+        **perms: Permission names set to `True` (must have) or `False` (must not
+            have). Unknown names raise `ValueError` when the check runs.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -1001,13 +1321,19 @@ def bot_has_permissions(**perms: bool) -> Callable[[Any], Any]:
 
 
 def bot_has_guild_permissions(**perms: bool) -> Callable[[Any], Any]:
-    """Check the bot member's guild permissions without channel overwrites.
+    """A decorator that requires the bot to have guild-wide permissions.
+
+    Like `bot_has_permissions()`, but channel overwrites are ignored.
+
+    Raises `MissingPermissions`, or `CheckFailure` in a direct message or before the
+    bot has logged in.
 
     Args:
-        **perms: Permission names and required boolean values; unknown names are rejected.
+        **perms: Permission names set to `True` (must have) or `False` (must not
+            have). Unknown names raise `ValueError` when the check runs.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -1019,13 +1345,15 @@ def bot_has_guild_permissions(**perms: bool) -> Callable[[Any], Any]:
 
 
 def bot_has_role(item: int | str) -> Callable[[Any], Any]:
-    """Require the bot's guild member to hold the specified role.
+    """A decorator that requires the bot to have a role.
+
+    Like `has_role()`, but for the bot's own member. Raises `CheckFailure`.
 
     Args:
-        item: Role name or ID required by this check.
+        item: The role ID (`int`), or the role name or ID as a string.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -1037,13 +1365,15 @@ def bot_has_role(item: int | str) -> Callable[[Any], Any]:
 
 
 def bot_has_any_role(*items: int | str) -> Callable[[Any], Any]:
-    """Require the bot's guild member to hold at least one specified role.
+    """A decorator that requires the bot to have at least one of several roles.
+
+    Like `has_any_role()`, but for the bot's own member. Raises `CheckFailure`.
 
     Args:
-        *items: Alternative role names or IDs accepted by this check.
+        *items: Role IDs (`int`), or role names or IDs as strings.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -1055,37 +1385,47 @@ def bot_has_any_role(*items: int | str) -> Callable[[Any], Any]:
 
 
 def is_nsfw() -> Callable[[Any], Any]:
-    """Restrict invocation to a channel marked as mature content.
+    """A decorator that only allows the command in NSFW channels.
+
+    Raises `CheckFailure` when the channel isn't marked NSFW or isn't cached.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
     return check(lambda ctx: bool(getattr(ctx.channel, "nsfw", False)))
 
 
 def guild_only() -> Callable[[Any], Any]:
-    """Restrict command invocation to guild channels.
+    """A decorator that only allows the command in guilds.
+
+    Raises `CheckFailure` when `ctx.guild` is `None`: in direct messages, and also
+    when the guild isn't cached.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
     return check(lambda ctx: ctx.guild is not None)
 
 
 def dm_only() -> Callable[[Any], Any]:
-    """Restrict command invocation to private channels.
+    """A decorator that only allows the command in direct messages.
+
+    Raises `CheckFailure` when the command is used in a cached guild. It passes
+    whenever `ctx.guild` is `None`, including in a guild that isn't cached.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
     return check(lambda ctx: ctx.guild is None)
 
 
 def is_owner() -> Callable[[Any], Any]:
-    """Check whether the invocation author is a configured bot owner.
+    """A decorator that only allows the bot's owners to use the command.
+
+    Uses `Bot.is_owner()`. Raises `CheckFailure` for anyone else.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that adds the check.
     """
 
     async def predicate(ctx: Context) -> bool:
@@ -1097,15 +1437,19 @@ def is_owner() -> Callable[[Any], Any]:
 def cooldown(
     rate: int, per: float, type: BucketType = BucketType.default
 ) -> Callable[[Any], Any]:
-    """Apply a local command cooldown independent of Fluxer HTTP limits.
+    """A decorator that limits how often a command can be used.
+
+    The limit is local to the bot process and unrelated to Fluxer's HTTP rate
+    limits. Raises `CommandOnCooldown` when a bucket has used all its uses for the
+    current window.
 
     Args:
-        rate: Number of uses permitted during the local cooldown interval.
-        per: Length of the local cooldown interval in seconds.
-        type: Type used by this operation.
+        rate: The number of uses allowed per window.
+        per: The length of the window, in seconds.
+        type: How uses are grouped into buckets, such as per user or per channel.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that sets the command's cooldown.
     """
 
     def decorator(func: Any) -> Any:
@@ -1122,15 +1466,16 @@ def cooldown(
 def max_concurrency(
     number: int, per: BucketType = BucketType.default, *, wait: bool = False
 ) -> Callable[[Any], Any]:
-    """Bound concurrent invocations within the selected command bucket.
+    """A decorator that limits how many invocations of a command run at once.
 
     Args:
-        number: Maximum concurrent command invocations allowed for a bucket.
-        per: Length of the local cooldown interval in seconds.
-        wait: Whether to return the created webhook message instead of an empty response.
+        number: The most invocations that may run at once in one bucket.
+        per: How invocations are grouped into buckets.
+        wait: Whether extra invocations wait for a free slot. When `False` they
+            fail with `MaxConcurrencyReached`.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator that sets the command's concurrency limit.
     """
 
     def decorator(func: Any) -> Any:
@@ -1144,30 +1489,70 @@ def max_concurrency(
     return decorator
 
 
-def before_invoke(coro: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-    """Register the coroutine run immediately before command execution.
+def _hook_decorator(
+    attribute: str, hook: Callable[..., Awaitable[Any]]
+) -> Callable[[Any], Any]:
+    """Build a decorator that attaches `hook` to a command or its callback."""
+    if not inspect.iscoroutinefunction(hook):
+        raise TypeError("The hook must be a coroutine.")
+
+    def decorator(func: Any) -> Any:
+        if isinstance(func, Command):
+            if attribute == "__before_invoke__":
+                func.before_invoke(hook)
+            else:
+                func.after_invoke(hook)
+        else:
+            setattr(func, attribute, hook)
+        return func
+
+    return decorator
+
+
+def before_invoke(hook: Callable[..., Awaitable[Any]]) -> Callable[[Any], Any]:
+    """A decorator that gives a command a before-invoke hook.
+
+    Same as `Command.before_invoke(hook)`, but usable above or below the
+    `command()` decorator, so one hook can be shared by several commands:
+
+    ```python
+    async def record_usage(ctx):
+        print(ctx.author, "used", ctx.command)
+
+    @bot.command()
+    @commands.before_invoke(record_usage)
+    async def ping(ctx):
+        await ctx.send("Pong!")
+    ```
 
     Args:
-        coro: Coroutine function invoked by the task or command wrapper.
+        hook: The coroutine to run before the command's callback.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator for a command or a command callback.
+
+    Raises:
+        TypeError: `hook` is not a coroutine function.
     """
-    setattr(coro, "__before_invoke__", True)
-    return coro
+    return _hook_decorator("__before_invoke__", hook)
 
 
-def after_invoke(coro: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
-    """Register the coroutine run after command execution.
+def after_invoke(hook: Callable[..., Awaitable[Any]]) -> Callable[[Any], Any]:
+    """A decorator that gives a command an after-invoke hook.
+
+    Same as `Command.after_invoke(hook)`, but usable above or below the
+    `command()` decorator. See `before_invoke()`.
 
     Args:
-        coro: Coroutine function invoked by the task or command wrapper.
+        hook: The coroutine to run after the command's callback.
 
     Returns:
-        The configured decorator or callback wrapper.
+        A decorator for a command or a command callback.
+
+    Raises:
+        TypeError: `hook` is not a coroutine function.
     """
-    setattr(coro, "__after_invoke__", True)
-    return coro
+    return _hook_decorator("__after_invoke__", hook)
 
 
 __all__ = (

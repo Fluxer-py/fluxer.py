@@ -1,6 +1,6 @@
 """Allowed mention policies for outgoing messages.
 
-``AllowedMentions`` matches discord.py's class: the same constructor, ``all()``,
+``AllowedMentions`` works like the equivalent: the same constructor, ``all()``,
 ``none()``, ``merge()`` and ``to_dict()``, and it can be set once on the client
 as ``allowed_mentions=`` to apply to every message sent.
 """

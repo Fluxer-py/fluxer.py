@@ -18,3 +18,5 @@ cogs, cooldowns, or the built-in help command.
 Use `fluxer.Client` if you need full event-driven control, custom command
 handling, direct REST helpers, cache access, gateway waiters, or advanced
 application behavior.
+
+Both start and stop the same way; see [Running your bot](../guide/running.md).

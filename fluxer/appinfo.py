@@ -1,7 +1,4 @@
-"""Appinfo helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Re-exports `AppInfo` and `Team`, the models for an application and its team."""
 
 from .fluxer_models import AppInfo, Team
 

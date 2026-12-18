@@ -3,16 +3,14 @@
 This example shows how to access a user's global display name (nickname)
 vs their username.
 
-Usage:
-    python examples/display_names.py
-
-Or with environment variable:
-    export FLUXER_BOT_TOKEN="your_token_here"  # Linux/Mac
-    $env:FLUXER_BOT_TOKEN="your_token_here"    # Windows PowerShell
-    python examples/display_names.py
+Usage (the token is read from the FLUXER_TOKEN environment variable):
+    export FLUXER_TOKEN="your_token_here"  # Linux/Mac
+    $env:FLUXER_TOKEN="your_token_here"    # Windows PowerShell
+    python examples/display_names.py [user_id]
 """
 
 import asyncio
+import os
 import sys
 
 from fluxer.http import HTTPClient
@@ -21,7 +19,7 @@ from fluxer.models.user import User
 
 async def main():
     """Fetch a user and print their username and display name."""
-    token = "bot_token"
+    token = os.environ["FLUXER_TOKEN"]
 
     # Optional: Specify a user ID to fetch (otherwise fetches bot user)
     user_id = sys.argv[1] if len(sys.argv) > 1 else None

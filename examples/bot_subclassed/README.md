@@ -39,5 +39,6 @@ For this example, follow these steps:
     - Bash: Execute `./.venv/bin/activate`
 6. While your venv is active:
    1. Run `pip install -r requirements.txt` to install the required dependencies for this example
-   2. Run `python3 main.py`
-   3. Enjoy your bot :D
+   2. Set the `FLUXER_TOKEN` environment variable to your bot token (Bash: `export FLUXER_TOKEN="your-token"`, Powershell: `$env:FLUXER_TOKEN = "your-token"`)
+   3. Run `python3 main.py`
+   4. Enjoy your bot :D

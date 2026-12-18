@@ -1,8 +1,8 @@
 """Thread metadata and thread membership models.
 
-A Fluxer thread is a channel object, so threads use the unified
-:class:`~fluxer.models.channel.Channel` model. This module holds the two
-thread-specific sub-objects: the archive state and a user's membership.
+A Fluxer thread is a channel object, so threads use the unified `Channel`
+model. This module holds the thread-specific pieces: the archive state, a
+user's membership in a thread and a page of thread search results.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from ..state import ConnectionState
     from .channel import Channel
     from .member import GuildMember
+    from .message import Message
 
 
 ThreadArchiveDuration = Literal[60, 1440, 4320, 10080]
@@ -31,15 +32,21 @@ def _maybe_int(value: Any) -> int | None:
 class ThreadMetadata:
     """Archive and lock state of a thread.
 
+    You get this from a thread channel's `thread_metadata`; you don't create it
+    yourself.
+
     Attributes:
         archived: Whether the thread is archived.
-        auto_archive_duration: Minutes of inactivity before the thread archives.
-        archive_timestamp: When the thread was last archived, unarchived, or given
-            a new auto archive duration.
-        locked: Whether only thread moderators can act in the thread.
-        invitable: Whether non-moderators can add members, present only on a
-            private thread.
-        create_timestamp: When the thread was created.
+        auto_archive_duration: Minutes of inactivity before the thread archives
+            (60, 1440, 4320 or 10080), or `None` when the payload omits it.
+        archive_timestamp: When the thread was last archived, unarchived, or
+            given a new auto archive duration, in UTC. `None` when unknown.
+        locked: Whether the thread is locked, so only members with Manage
+            Threads can unarchive it.
+        invitable: Whether non-moderators can add other members to the thread.
+            Only set on private threads; `None` otherwise.
+        create_timestamp: When the thread was created, in UTC. `None` when the
+            payload omits it.
     """
 
     archived: bool = False
@@ -54,7 +61,7 @@ class ThreadMetadata:
         """Build thread metadata from its decoded payload.
 
         Args:
-            data: Thread metadata object.
+            data: The thread metadata object.
 
         Returns:
             The parsed metadata.
@@ -73,22 +80,24 @@ class ThreadMetadata:
 class ThreadMember:
     """A user's membership in a thread.
 
-    As in discord.py, ``id`` is the member's user ID. Fluxer's own thread member
-    object names the thread ``id`` and the user ``user_id``; both are mapped here.
+    You get these from a thread's member list, `Channel.fetch_members()` and
+    the thread member events; you don't create them yourself.
+
+    Like the equivalent, `id` is the member's user ID. Fluxer's own thread member
+    object names the thread `id` and the user `user_id`; both are mapped here.
 
     Attributes:
         id: The ID of the user.
         thread_id: The ID of the thread.
-        joined_at: When the user last joined the thread.
-        flags: Thread member flags.
-        muted: Whether the user muted the thread, present only on the current
-            user's own membership.
-        mute_config: The stored mute expiry, present only on the current user's
-            own membership.
-        guild_id: The ID of the thread's guild, when known.
-        thread: The cached thread channel, when available.
-        member: The guild member behind this membership, when available.
-        raw_data: Original payload; excluded from repr.
+        joined_at: When the user last joined the thread, in UTC. `None` when
+            the payload omits it.
+        flags: The thread member flags as a raw integer.
+        muted: Whether the user muted the thread. Only set on the current
+            user's own membership; `None` otherwise.
+        mute_config: The raw mute settings (such as when the mute ends). Only
+            set on the current user's own membership; `None` otherwise.
+        guild_id: The ID of the thread's guild, or `None` when unknown.
+        raw_data: The thread member payload this object was built from.
     """
 
     id: int
@@ -123,6 +132,10 @@ class ThreadMember:
 
         Returns:
             The parsed thread member.
+
+        Raises:
+            ValueError: Neither the payload nor the arguments give a user ID
+                and a thread ID.
         """
         resolved_user = _maybe_int(data.get("user_id")) or user_id
         resolved_thread = _maybe_int(data.get("id")) or thread_id
@@ -142,10 +155,9 @@ class ThreadMember:
 
     @property
     def thread(self) -> Channel | None:
-        """The cached thread this membership belongs to.
+        """The thread this membership belongs to.
 
-        Returns:
-            The thread channel, or None when it is not cached.
+        `None` when the thread isn't cached.
         """
         if self._state is None:
             return None
@@ -155,8 +167,8 @@ class ThreadMember:
     def member(self) -> GuildMember | None:
         """The guild member behind this membership.
 
-        Returns:
-            The member from the payload or the member cache, or None.
+        Taken from the payload when it carried one, otherwise from the member
+        cache. `None` when neither has it.
         """
         if self._member is not None:
             return self._member
@@ -166,12 +178,39 @@ class ThreadMember:
 
     @property
     def mention(self) -> str:
-        """Mention string for the member's user.
-
-        Returns:
-            The ``<@id>`` mention.
-        """
+        """The string that mentions this user, such as `<@123>`."""
         return f"<@{self.id}>"
 
 
-__all__ = ("ThreadArchiveDuration", "ThreadMember", "ThreadMetadata")
+@dataclass(slots=True)
+class ThreadSearchResult:
+    """One page of `Channel.search_threads()` results.
+
+    While Fluxer builds the guild's thread index, `indexing` is `True`, the
+    page is empty and `retry_after` says how long to wait before retrying.
+
+    Attributes:
+        threads: The matching thread channels on this page. `thread.me` is
+            set for threads the current user has joined.
+        has_more: Whether more threads match after this page.
+        total_results: The total number of matching threads across all pages.
+        first_messages: The first message of each returned forum post.
+        indexing: Whether Fluxer is still building the thread index.
+        retry_after: Seconds to wait before retrying while `indexing` is
+            `True`; `None` otherwise.
+    """
+
+    threads: list[Channel] = field(default_factory=list)
+    has_more: bool = False
+    total_results: int = 0
+    first_messages: list[Message] = field(default_factory=list)
+    indexing: bool = False
+    retry_after: float | None = None
+
+
+__all__ = (
+    "ThreadArchiveDuration",
+    "ThreadMember",
+    "ThreadMetadata",
+    "ThreadSearchResult",
+)

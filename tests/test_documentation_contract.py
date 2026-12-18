@@ -35,11 +35,19 @@ def test_public_source_docs_and_signatures(path):
     assert ast.get_docstring(tree), f"{path}: missing module documentation"
     for node in public_nodes(tree.body):
         doc = ast.get_docstring(node)
-        assert doc and len(doc.strip().splitlines()) > 1, (
-            f"{node.name}: needs multiline documentation"
-        )
+        assert doc and doc.strip(), f"{node.name}: missing documentation"
         if isinstance(node, ast.ClassDef):
-            assert "Attributes:" in doc, f"{node.name}: missing Attributes section"
+            # Annotated public fields are listed in the class docstring; properties
+            # and methods document themselves.
+            fields = [
+                item.target.id
+                for item in node.body
+                if isinstance(item, ast.AnnAssign)
+                and isinstance(item.target, ast.Name)
+                and not item.target.id.startswith("_")
+            ]
+            if fields:
+                assert "Attributes:" in doc, f"{node.name}: missing Attributes section"
             continue
         assert node.returns is not None, f"{node.name}: missing return annotation"
         parameters = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]

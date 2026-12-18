@@ -1,4 +1,10 @@
-"""Permission masks and guild-channel overwrite types for fluxer.py."""
+"""Channel permission overwrite classes.
+
+`PermissionOverwrite` is for building an overwrite and `ChannelPermissionOverwrite`
+is one stored on a channel.
+
+`Permissions` itself lives in `fluxer.enums` and is re-exported here.
+"""
 
 from __future__ import annotations
 
@@ -17,11 +23,12 @@ for _permission in Permissions:
 
 
 class PermissionOverwriteType(enum.IntEnum):
-    """Identify the kind of guild-channel overwrite target.
+    """What a channel permission overwrite applies to.
 
     Attributes:
-        ROLE: An overwrite targeting a guild role.
-        MEMBER: An overwrite targeting one guild member.
+        ROLE: The overwrite applies to everyone with a role. The guild's ID
+            targets the ``@everyone`` role.
+        MEMBER: The overwrite applies to one guild member.
     """
 
     ROLE = 0
@@ -29,13 +36,13 @@ class PermissionOverwriteType(enum.IntEnum):
 
 
 class PermissionOverwritePayload(TypedDict):
-    """Describe the raw overwrite shape stored on a guild channel.
+    """The JSON shape of a permission overwrite in a channel payload.
 
     Attributes:
-        id: Decimal target snowflake.
-        type: Integer overwrite target type.
-        allow: Decimal string containing explicitly allowed permission bits.
-        deny: Decimal string containing explicitly denied permission bits.
+        id: The ID of the role or member, as a decimal string.
+        type: ``0`` for a role, ``1`` for a member (see `PermissionOverwriteType`).
+        allow: The allowed permission bits, as a decimal string.
+        deny: The denied permission bits, as a decimal string.
     """
 
     id: str
@@ -77,38 +84,50 @@ def _coerce_mask(value: object, *, name: str) -> int:
 
 
 class PermissionOverwrite:
-    """Build explicit allow and deny values for a guild channel.
+    """A set of permission overrides for one role or member in a channel.
 
-    A permission value of ``True`` allows the operation, ``False`` denies it,
-    and ``None`` leaves it unset. Permission names are lowercase attributes and
-    keyword arguments. Aliases resolve to their canonical permission name.
+    Every permission is an attribute named after the lowercase `Permissions`
+    member, such as `send_messages` or `manage_messages`. Each one is `True`
+    (explicitly allowed), `False` (explicitly denied) or `None` (not overridden,
+    so the role permissions apply). Aliases such as `create_invite` work too and
+    map to their canonical name.
 
-    Attributes:
-        send_messages: One example of the dynamic tri-state permission attributes.
+    Pass one to `Channel.set_permissions()`; `Channel.overwrites_for()` returns
+    one. Iterating yields ``(name, value)`` pairs for every permission, and two
+    overwrites are equal when they set the same values.
+
+    Example:
+        ```python
+        overwrite = fluxer.PermissionOverwrite(send_messages=False)
+        overwrite.add_reactions = True
+        await channel.set_permissions(role, overwrite=overwrite)
+        ```
     """
 
     __slots__ = ("_values",)
 
     def __init__(self, **permissions: bool | None) -> None:
-        """Initialize an overwrite from permission keyword values.
+        """Create an overwrite.
 
         Args:
-            **permissions: Lowercase permission names mapped to tri-state values.
+            **permissions: Permission names, such as ``send_messages=False``,
+                each set to `True`, `False` or `None`.
+
+        Raises:
+            ValueError: A name isn't a Fluxer permission.
+            TypeError: A value isn't `True`, `False` or `None`.
         """
         object.__setattr__(self, "_values", {})
         self.update(**permissions)
 
     def __getattr__(self, name: str) -> bool | None:
-        """Return the tri-state value for a permission attribute.
+        """Return a permission's value: `True`, `False`, or `None` when unset.
 
         Args:
-            name: Lowercase permission name or alias.
-
-        Returns:
-            The explicit value, or ``None`` when the permission is unset.
+            name: The lowercase permission name or alias.
 
         Raises:
-            AttributeError: The name does not identify a Fluxer permission.
+            AttributeError: The name isn't a Fluxer permission.
         """
         try:
             canonical = _permission_name(name)
@@ -117,15 +136,15 @@ class PermissionOverwrite:
         return self._values.get(canonical)
 
     def __setattr__(self, name: str, value: bool | None) -> None:
-        """Set or clear a permission through its lowercase attribute.
+        """Set a permission to `True` or `False`, or clear it with `None`.
 
         Args:
-            name: Lowercase permission name or alias.
-            value: ``True``, ``False``, or ``None``.
+            name: The lowercase permission name or alias.
+            value: `True`, `False` or `None`.
 
         Raises:
-            AttributeError: The name does not identify a Fluxer permission.
-            TypeError: The value is not a valid tri-state value.
+            AttributeError: The name isn't a Fluxer permission.
+            TypeError: The value isn't `True`, `False` or `None`.
         """
         if name == "_values":
             object.__setattr__(self, name, value)
@@ -141,10 +160,11 @@ class PermissionOverwrite:
             self._values[canonical] = checked
 
     def __iter__(self) -> Iterator[tuple[str, bool | None]]:
-        """Iterate over canonical permission names and tri-state values.
+        """Iterate over every permission, set or not.
 
         Yields:
-            Each canonical lowercase permission name and its current value.
+            ``(name, value)`` pairs, with the canonical lowercase name and `True`,
+            `False` or `None`.
         """
         for permission in Permissions:
             canonical = permission.name
@@ -154,36 +174,32 @@ class PermissionOverwrite:
             yield name, self._values.get(name)
 
     def __eq__(self, other: object) -> bool:
-        """Compare two overwrites by their explicit permission values.
+        """Return whether both overwrites set the same permissions to the same values.
 
         Args:
-            other: Object to compare with this overwrite.
-
-        Returns:
-            Whether both overwrites contain the same explicit values.
+            other: The object to compare with.
         """
         if not isinstance(other, PermissionOverwrite):
             return NotImplemented
         return self._values == other._values
 
     def __repr__(self) -> str:
-        """Return a diagnostic representation of the overwrite.
-
-        Returns:
-            A representation containing only explicit permission values.
-        """
+        """Return a debug representation listing only the permissions that are set."""
         values = ", ".join(f"{key}={value!r}" for key, value in self._values.items())
         return f"PermissionOverwrite({values})"
 
     def update(self, **permissions: bool | None) -> None:
-        """Apply one or more tri-state permission values.
+        """Set several permissions at once.
+
+        Every name and value is checked before anything changes.
 
         Args:
-            **permissions: Lowercase permission names mapped to tri-state values.
+            **permissions: Permission names, such as ``send_messages=True``, each
+                set to `True`, `False` or `None` (to clear it).
 
         Raises:
-            ValueError: A name does not identify a Fluxer permission.
-            TypeError: A value is not ``True``, ``False``, or ``None``.
+            ValueError: A name isn't a Fluxer permission.
+            TypeError: A value isn't `True`, `False` or `None`.
         """
         validated: list[tuple[str, bool | None]] = []
         for name, value in permissions.items():
@@ -195,10 +211,11 @@ class PermissionOverwrite:
                 self._values[name] = value
 
     def pair(self) -> tuple[Permissions, Permissions]:
-        """Return separate allow and deny permission masks.
+        """Return the overwrite as allow and deny masks.
 
         Returns:
-            The explicit allow mask followed by the explicit deny mask.
+            An ``(allow, deny)`` tuple of `Permissions`: the permissions set to
+            `True` and the ones set to `False`.
         """
         allow = Permissions(0)
         deny = Permissions(0)
@@ -216,17 +233,22 @@ class PermissionOverwrite:
         allow: int | str | Permissions,
         deny: int | str | Permissions,
     ) -> PermissionOverwrite:
-        """Build an overwrite from separate allow and deny masks.
+        """Create an overwrite from allow and deny masks.
 
-        Undefined bits are discarded. When a bit occurs in both masks, the
-        allow value takes precedence.
+        Bits that aren't a known permission are dropped. A bit set in both masks
+        counts as allowed.
 
         Args:
-            allow: Explicitly allowed permission mask.
-            deny: Explicitly denied permission mask.
+            allow: The allowed permissions, as `Permissions`, an integer or a
+                decimal string.
+            deny: The denied permissions, in the same forms.
 
         Returns:
-            A tri-state overwrite representing the known permission bits.
+            The new overwrite.
+
+        Raises:
+            TypeError: A mask isn't an integer, decimal string or `Permissions`.
+            ValueError: A mask is negative, too large, or not a decimal string.
         """
         allow_mask = _coerce_mask(allow, name="allow") & _KNOWN_PERMISSION_MASK
         deny_mask = _coerce_mask(deny, name="deny") & _KNOWN_PERMISSION_MASK
@@ -239,23 +261,27 @@ class PermissionOverwrite:
         return overwrite
 
     def is_empty(self) -> bool:
-        """Return whether no permission has an explicit value.
+        """Return whether the overwrite sets no permission.
 
         Returns:
-            ``True`` when every permission is unset.
+            `True` when every permission is `None`.
         """
         return not self._values
 
 
 @dataclass(frozen=True, slots=True)
 class ChannelPermissionOverwrite:
-    """Represent one stored guild-channel permission overwrite.
+    """A permission overwrite as stored on a guild channel.
+
+    You get these from `Channel.overwrites`. They are immutable; to change a
+    channel's permissions, call `to_overwrite()`, edit the result and pass it to
+    `Channel.set_permissions()`.
 
     Attributes:
-        id: Snowflake of the targeted role or member.
-        type: Kind of target selected by the overwrite.
-        allow: Explicitly allowed permission mask.
-        deny: Explicitly denied permission mask.
+        id: The ID of the role or member the overwrite applies to.
+        type: Whether `id` is a role or a member.
+        allow: The permissions explicitly allowed.
+        deny: The permissions explicitly denied.
     """
 
     id: int
@@ -264,11 +290,12 @@ class ChannelPermissionOverwrite:
     deny: Permissions
 
     def __post_init__(self) -> None:
-        """Normalize values supplied to the immutable record.
+        """Validate and normalise the fields.
 
         Raises:
             TypeError: The ID or either mask has an unsupported type.
-            ValueError: The target type or either mask is outside its valid range.
+            ValueError: The ID isn't positive, the type isn't a known
+                `PermissionOverwriteType`, or a mask is out of range.
         """
         if isinstance(self.id, bool):
             raise TypeError("Overwrite id must be an integer snowflake")
@@ -287,13 +314,18 @@ class ChannelPermissionOverwrite:
 
     @classmethod
     def from_data(cls, data: Mapping[str, object]) -> ChannelPermissionOverwrite:
-        """Parse a stored overwrite payload.
+        """Build an overwrite from a channel payload's overwrite object.
 
         Args:
-            data: Raw guild-channel overwrite payload.
+            data: The overwrite object, with ``id``, ``type``, ``allow`` and
+                ``deny``. A missing ``allow`` or ``deny`` counts as ``0``.
 
         Returns:
-            A validated immutable overwrite record.
+            The parsed overwrite.
+
+        Raises:
+            TypeError: A field has the wrong type.
+            ValueError: A field isn't a valid value.
         """
         raw_id = data["id"]
         if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
@@ -319,18 +351,19 @@ class ChannelPermissionOverwrite:
         )
 
     def to_overwrite(self) -> PermissionOverwrite:
-        """Convert this record to a mutable tri-state overwrite.
+        """Convert to an editable `PermissionOverwrite`.
 
         Returns:
-            A permission overwrite containing all known explicit bits.
+            A `PermissionOverwrite` with the same allowed and denied permissions.
         """
         return PermissionOverwrite.from_pair(self.allow, self.deny)
 
     def to_dict(self) -> PermissionOverwritePayload:
-        """Serialize this record to Fluxer's decimal-string payload shape.
+        """Convert to the JSON shape Fluxer uses in channel payloads.
 
         Returns:
-            A raw overwrite dictionary suitable for channel payloads.
+            A dict with ``id``, ``type``, ``allow`` and ``deny``, the masks as
+            decimal strings.
         """
         return {
             "id": str(self.id),
@@ -343,13 +376,18 @@ class ChannelPermissionOverwrite:
 def parse_permission_overwrite(
     data: Mapping[str, object],
 ) -> PermissionOverwritePayload:
-    """Normalize one raw guild-channel overwrite payload.
+    """Validate and normalise one overwrite object from a channel payload.
 
     Args:
-        data: Raw guild-channel overwrite payload.
+        data: The overwrite object, with ``id``, ``type``, ``allow`` and ``deny``.
 
     Returns:
-        A compatibility dictionary with normalized wire values.
+        The overwrite with ``id`` and the masks as decimal strings and ``type`` as
+        an integer.
+
+    Raises:
+        TypeError: A field has the wrong type.
+        ValueError: A field isn't a valid value.
     """
     return ChannelPermissionOverwrite.from_data(data).to_dict()
 
@@ -361,7 +399,11 @@ def _effective_permissions(
     user_id: int,
     channel: dict[str, Any] | None = None,
 ) -> Permissions:
-    """Compute the documented role union and channel overwrite precedence."""
+    """Compute a member's permissions from raw guild, member, role and channel dicts.
+
+    Applies roles, then the ``@everyone``, role and member channel overwrites in
+    that order. The guild owner and administrators get every bit.
+    """
     guild_id = int(guild["id"])
     role_ids = {int(role_id) for role_id in member.get("roles", [])}
     mask = 0

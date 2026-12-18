@@ -1,6 +1,7 @@
-"""Optional LiveKit voice connections and FFmpeg PCM playback.
+"""Voice connections over LiveKit and FFmpeg audio playback.
 
-This module documents the existing implementation and its supported public surface.
+Importing this module needs the `voice` extra (`pip install fluxer.py[voice]`);
+without it the import raises `ImportError`.
 """
 
 from __future__ import annotations
@@ -26,18 +27,23 @@ except ImportError:
 
 
 class FFmpegPCMAudio:
-    """An audio source that reads from a file via ffmpeg.
+    """An audio source that decodes a file or URL to PCM with FFmpeg.
+
+    Pass it to `VoiceClient.play()`. FFmpeg runs only while the source plays,
+    converting the input to signed 16-bit PCM at `sample_rate`.
 
     Note:
-        Requires the `voice` extra: `pip install fluxer.py[voice]`.
+        Requires the `voice` extra: `pip install fluxer.py[voice]` and an
+        `ffmpeg` executable.
 
     Attributes:
-        path: Filesystem path or operation path accepted by this method.
-        executable: FFmpeg executable name or path.
-        before_options: FFmpeg options placed before the input argument.
-        options: FFmpeg options appended after the input argument.
-        sample_rate: PCM sample rate expected by the audio source.
-        num_channels: Number of PCM channels used for playback.
+        path: The input FFmpeg reads, a file path or any input FFmpeg accepts
+            (such as a URL).
+        executable: The FFmpeg executable name or path.
+        before_options: Extra FFmpeg arguments placed before `-i`, or `None`.
+        options: Extra FFmpeg arguments placed after the input, or `None`.
+        sample_rate: The output sample rate in Hz.
+        num_channels: The number of output audio channels.
     """
 
     def __init__(
@@ -50,15 +56,17 @@ class FFmpegPCMAudio:
         sample_rate: int = 48000,
         num_channels: int = 2,
     ) -> None:
-        """Initialize the ffmpeg pcmaudio with the supplied configuration.
+        """Create an FFmpeg audio source.
 
         Args:
-            path: Filesystem path or operation path accepted by this method.
-            executable: FFmpeg executable name or path.
-            before_options: FFmpeg options placed before the input argument.
-            options: FFmpeg options appended after the input argument.
-            sample_rate: PCM sample rate expected by the audio source.
-            num_channels: Number of PCM channels used for playback.
+            path: The input for FFmpeg to read, a file path or URL.
+            executable: The FFmpeg executable name or path.
+            before_options: Extra FFmpeg arguments placed before `-i`, as one
+                shell-style string (for example `"-ss 30"`).
+            options: Extra FFmpeg arguments placed after the input, as one
+                shell-style string.
+            sample_rate: The output sample rate in Hz.
+            num_channels: The number of output audio channels.
 
         Note:
             Requires the `voice` extra: `pip install fluxer.py[voice]`.
@@ -72,26 +80,24 @@ class FFmpegPCMAudio:
 
 
 class VoiceClient:
-    """Manages a voice connection to a channel via LiveKit.
+    """A voice connection to a guild voice channel, carried over LiveKit.
+
+    You get one from `Client.join_voice()` or `Channel.connect()`; don't create
+    it yourself. It plays one audio source at a time. Use it as an async
+    context manager to disconnect automatically.
 
     Note:
         Requires the `voice` extra: `pip install fluxer.py[voice]`.
-
-    Attributes:
-        is_connected: Return whether the underlying connection is currently established.
-        is_playing: Return whether this voice client has a published audio track.
-        is_paused: Return whether playback is paused while an audio track is published.
-        channel_id: Channel id.
-        guild_id: Guild id.
     """
 
     def __init__(self, guild_id: int, channel_id: int, gateway: Gateway) -> None:
-        """Initialize the voice client with the supplied configuration.
+        """Create a voice client for a channel; `Client.join_voice()` does this.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            channel_id: Identity of the channel used by this operation.
-            gateway: Gateway used by this operation.
+            guild_id: The ID of the guild the voice channel is in.
+            channel_id: The ID of the voice channel.
+            gateway: The gateway session that serves the guild, used to send
+                voice state updates.
 
         Note:
             Requires the `voice` extra: `pip install fluxer.py[voice]`.
@@ -112,84 +118,40 @@ class VoiceClient:
 
     @property
     def is_connected(self) -> bool:
-        """Return whether the underlying connection is currently established.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
-        """
+        """Whether the LiveKit room is connected."""
         return self._room is not None and self._connected.is_set()
 
     @property
     def is_playing(self) -> bool:
-        """Return whether this voice client has a published audio track.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
-        """
+        """Whether an audio track is published, including while it is paused."""
         return self._current_publication is not None
 
     @property
     def is_paused(self) -> bool:
-        """Return whether playback is paused while an audio track is published.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
-        """
+        """Whether playback is paused with `pause()` while a track is published."""
         return self._current_publication is not None and not self._resume_event.is_set()
 
     @property
     def channel_id(self) -> int:
-        """Channel id.
-
-        Returns:
-            The result of this operation.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
-        """
+        """The ID of the voice channel this client joined."""
         return self._channel_id
 
     @property
     def guild_id(self) -> int:
-        """Guild id.
-
-        Returns:
-            The result of this operation.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
-        """
+        """The ID of the guild the voice channel is in."""
         return self._guild_id
 
     def pause(self) -> None:
-        """Pause reads feeding the current voice playback.
+        """Pause the current `FFmpegPCMAudio` playback.
 
-        Returns:
-            None.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
+        FFmpeg output stops being read until `resume()`; the track stays
+        published. A raw LiveKit `AudioSource` isn't affected, since you feed it
+        yourself.
         """
         self._resume_event.clear()
 
     def resume(self) -> None:
-        """Resume reads feeding the current voice playback.
-
-        Returns:
-            None.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
-        """
+        """Resume playback paused with `pause()`."""
         self._resume_event.set()
 
     async def _wait_until_connected(self, timeout: float = 30.0) -> None:
@@ -250,14 +212,24 @@ class VoiceClient:
         *,
         after: Callable[[Exception | None], Any] | None = None,
     ) -> None:
-        """Publish an audio source through the active LiveKit connection.
+        """Start playing an audio source, stopping whatever is playing first.
+
+        An `FFmpegPCMAudio` plays in the background, so this returns as soon as
+        playback starts; use `play_file()` to wait for the end. A LiveKit
+        `AudioSource` is published as a track that you feed frames into
+        yourself.
 
         Args:
-            source: Audio source published through the active LiveKit connection.
-            after: Completion callback receiving the playback error, or None on success.
+            source: An `FFmpegPCMAudio`, or a `livekit.rtc.AudioSource`.
+            after: For an `FFmpegPCMAudio` only: a function (or coroutine
+                function) called when playback ends, with the exception that
+                stopped it or `None`. Errors it raises are logged.
 
-        Returns:
-            None.
+        Raises:
+            TypeError: `after` was given with a LiveKit `AudioSource`.
+            RuntimeError: The client isn't connected to a voice channel (for a
+                LiveKit `AudioSource`; an `FFmpegPCMAudio` passes the error to
+                `after`).
 
         Note:
             Requires the `voice` extra: `pip install fluxer.py[voice]`.
@@ -369,10 +341,10 @@ class VoiceClient:
             await proc.wait()
 
     async def stop(self) -> None:
-        """Stop.
+        """Stop playback and unpublish the audio track.
 
-        Returns:
-            None.
+        For an `FFmpegPCMAudio`, the FFmpeg process is killed and `after` is
+        called with `None`. Does nothing when nothing is playing.
 
         Note:
             Requires the `voice` extra: `pip install fluxer.py[voice]`.
@@ -399,14 +371,15 @@ class VoiceClient:
         *,
         after: Callable[[Exception | None], Any] | None = None,
     ) -> None:
-        """Convenience wrapper around play(FFmpegPCMAudio(...)) that blocks until done. Added for testing and simple playback.
+        """Play a file with FFmpeg and wait until it finishes.
+
+        Same as `play(FFmpegPCMAudio(path), after=after)`, but returns only when
+        playback ends or is stopped.
 
         Args:
-            path: Filesystem path or operation path accepted by this method.
-            after: Completion callback receiving the playback error, or None on success.
-
-        Returns:
-            None.
+            path: The file path or URL for FFmpeg to read.
+            after: A function (or coroutine function) called when playback ends,
+                with the exception that stopped it or `None`.
 
         Note:
             Requires the `voice` extra: `pip install fluxer.py[voice]`.
@@ -419,12 +392,10 @@ class VoiceClient:
             await self._playback_task
 
     async def disconnect(self) -> None:
-        """Leave the issued voice connection and release LiveKit resources.
+        """Stop playback, leave the voice channel and close the LiveKit room.
 
-        Requires the optional voice extra. Repeated calls are safe.
-
-        Returns:
-            None.
+        Sends a voice state update that drops this connection when the gateway
+        is connected. Calling it again is safe.
 
         Note:
             Requires the `voice` extra: `pip install fluxer.py[voice]`.
@@ -445,27 +416,18 @@ class VoiceClient:
             self._connection_id = None
 
     async def __aenter__(self) -> VoiceClient:
-        """Enter the asynchronous context and return this object.
+        """Enter the context.
 
         Returns:
-            This instance, allowing chained calls.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
+            This voice client.
         """
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        """Release resources when leaving the asynchronous context.
+        """Disconnect when leaving the context.
 
         Args:
-            *_:  used by this operation.
-
-        Returns:
-            None.
-
-        Note:
-            Requires the `voice` extra: `pip install fluxer.py[voice]`.
+            *_: The exception details, ignored.
         """
         await self.disconnect()
 

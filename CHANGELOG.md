@@ -1,10 +1,106 @@
 # Changelog
 
+## [0.5.0-alpha.7] (development) - 2026-12-17
+
+### Added
+
+- Added `Attachment.refresh()`, `Attachment.url_expires_at` and `Client.refresh_attachment_urls()` to renew signed attachment URLs, which expire after about a day. `Attachment.read()`, `save()` and `to_file()` refresh a URL that is about to expire before downloading it
+- Added Gateway sharding: `Client`/`Bot` take `shard_id` and `shard_count` to run one shard, and `AutoShardedClient`/`commands.AutoShardedBot` run several shards in one process with `shards`, `get_shard()`, `latencies`, `ShardInfo`, per-shard `change_presence(shard_id=...)` and the `on_shard_connect`, `on_shard_disconnect`, `on_shard_ready` and `on_shard_resumed` events; see the new "Sharding" docs page
+- Added `HTTPException.request_id` from the response's `X-Request-ID` header, also shown in the error text for bug reports
+- Added `Guild.shard_id`, and `before`, `after`, `limit` and `with_counts` on `HTTPClient.get_current_user_guilds()`
+- Added message forwarding: `Message.forward()` and `PartialMessage.forward()`, with Fluxer's `attachments` and `embed_indices` to copy only some media, plus `MessageReferenceType`, `Message.to_reference()`, `MessageReference.from_message()` and `MessageReference.jump_url`; see the new "Messages" docs page
+- Added `reference=` to `Channel.send()`, `Message.send()`, `Message.send_to_channel()` and the sends that go through them (`User.send()`, `GuildMember.send()`, `Context.send()`), taking a `Message`, `PartialMessage` or `MessageReference`
+- Added forum and media channels: `Channel.create_post()` (returning a `ThreadWithMessage`), `ForumTag` with `create_tag()`, `edit_tag()`, `delete_tag()` and `get_tag()`, the forum fields (`available_tags`, `default_reaction_emoji`, `default_layout`, `default_sort_order`, `default_tag_setting`, `default_thread_slowmode_delay`, `member_ids_preview`), `is_forum` and `is_media()`, and the `ForumLayoutType` and `ForumOrderType` enums; see the "Threads" docs page
+- Added `available_tags`, `default_reaction_emoji`, `default_layout`, `default_sort_order`, `default_tag_setting`, `require_tag`, `hide_media_download_options`, `pinned` and `applied_tags` to `Channel.edit()`
+- Added Fluxer's thread search and forum post data: `Channel.search_threads()` (by name, tags, archive state and sort order, returning a `ThreadSearchResult`) and `Channel.fetch_post_data()` (the creator and first message of forum posts, as `ForumPostData`)
+- Added guild channel creation: `Guild.create_text_channel()` (with `news=True` for announcement channels), `create_announcement_channel()`, `create_voice_channel()`, `create_category()` (and `create_category_channel()`), `create_forum()` (with `media=True` for media channels) and `create_link_channel()`, all taking `overwrites` and `reason`; see the new "Channels" docs page
+- Added `Guild.default_role`, the @everyone role
+- `HTTPClient.create_guild_channel()` accepts announcement, forum and media channel types and a `reason`
+- Added announcement channels: `Message.publish()` (and `PartialMessage.publish()`), `Channel.follow()` returning the follower `Webhook`, `Channel.follower_stats()`, `Message.fetch_crosspost_source()`, `Channel.is_announcement` and `is_news()`, and `edit(type=...)` to convert between text and announcement channels; see the "Messages" docs page
+- Added the `MessageFlags.crossposted`, `is_crossposted` and `source_message_deleted` flags, the `MessageType` enum, and `Webhook.type` (`WebhookType`), `source_guild` and `source_channel`
+- Added webhook threads: `Webhook.send()` takes `thread`, and `thread_name` and `applied_tags` to create a forum post; `edit_message()`, `delete_message()`, `execute_github()` and `execute_slack()` take `thread`, and the new `Webhook.fetch_message()` does too. A `WebhookMessage` sent into a thread edits and deletes in that thread
+- Added `ChannelFlags` with `pinned`, `require_tag` and `hide_media_download_options`, the `fluxer.channel.ForumChannel` alias and `commands.ForumChannelConverter`
+- Added `Client.fetch_invite()` (and `HTTPClient.get_invite()`), which fetches an invite by its code or link without using it up, and `commands.BadInviteArgument`
+- Added `Context.invoked_subcommand`, `Context.subcommand_passed` and `Context.invoked_parents`, and `Command.__call__()` for calling a command's callback with its cog
+- Added `ignored_events=` to `Client`, `Bot` and the sharded clients, and `Client.ignored_events`: Fluxer's Identify event filter, which replaces intents for receiving fewer events (for example `["TYPING_START"]`)
+- Added `Cog.cog_check()`, a check for every command and subcommand of a cog, and `Cog.bot_check()` and `Cog.bot_check_once()`, which add a global check while the cog is loaded; the help command hides commands whose `cog_check` fails
+- Added `commands.Range` and `commands.RangeError`: annotate a parameter as `Range[int, 1, 10]`, `Range[float, None, 1.0]` or `Range[str, 3, 20]` to limit a number or the length of text; type checkers see the plain type
+- Added `Command.reinvoke()` and `Group.reinvoke()`, which `Context.reinvoke()` uses, and `Command.parents`, `root_parent` and `full_parent_name`
+- Command parameters annotated as `fluxer.Message`, `fluxer.Invite` or `fluxer.PartialEmoji` now use `MessageConverter`, `InviteConverter` and `PartialEmojiConverter`, and `EmojiConverter` also finds an emoji by name
+
+### Changed
+
+- `Message.type` is now a `MessageType` when Fluxer sends a known type; it is an `IntEnum`, so comparisons with integers still work
+- Flag objects (`MessageFlags`, `AttachmentFlags`, `ChannelFlags`, ...) now compare equal by value, also to a plain `int`
+- `MessageReference.type` is now a `MessageReferenceType` (an `IntEnum`, so comparisons with `0` and `1` still work), and `MessageReference.message_id` is None for a reference without a message, such as on a `CHANNEL_FOLLOW_ADD` system message
+- The default instance is now `https://fluxer.com`, following Fluxer's move from `fluxer.app`: discovery reads `https://fluxer.com/.well-known/fluxer`, and `fluxer.http.DEFAULT_API_URL` is `https://fluxer.com/api/v1`. Bots that pass no `instance_url` or `api_url` need no change; replace any hardcoded `api.fluxer.app` or `gateway.fluxer.app` URL before 1 November 2027
+- `AutoShardedClient` without a `shard_count` counts the bot's guilds at startup and uses enough shards to keep each at or under 2,000, because Fluxer's `/gateway/bot` always recommends 1
+- Guild commands (`request_guild_members()`, `request_lazy_members()`, `request_guild_counts()`, `request_channel_member_counts()`) and voice connections go through the shard that owns the guild
+- Global checks stop at the first one that fails, like command checks already did, and `Command.can_run()` sets `ctx.command` to the command being checked while its checks run (the help command used to leave it as `help`). A failed command check's `CheckFailure` now names the command
+
+### Fixed
+
+- `commands.Bot` passes `max_private_channels` on to `Client` instead of ignoring it
+- An `errors` value in an error response that isn't the documented list no longer crashes while the exception is built, which used to hide the original API error
+- `InviteConverter` works: it fetches the invite and raises `BadInviteArgument` when the code doesn't resolve, instead of always failing with `CommandInvokeError`
+- `EmojiConverter` (and a `fluxer.Emoji` annotation) accepts the `<:name:id>` and `<a:name:id>` text a user gets by typing the emoji, and raises `EmojiNotFound` instead of `BadArgument` for anything it can't find
+- `PartialEmojiConverter` raises `BadArgument` for broken markup such as `<:name:abc>` instead of an unhandled `ValueError`
+- `BadUnionArgument.param` is now the `inspect.Parameter` that failed instead of the string `"argument"`; `run_converter()` takes an optional `param`
+- A command callback receives the context in its first parameter (after `self` in a cog) whatever the parameter is called, instead of only when it is named `ctx`
+- `Context.invoke()` passes the cog to commands defined in a cog, and no longer overwrites `ctx.command`, `ctx.args` and `ctx.kwargs`
+- `Cog.cog_before_invoke()` and `cog_after_invoke()` are now called, the module-level `commands.before_invoke()` and `commands.after_invoke()` decorators work, and a command hook defined in a cog receives the cog as `self`
+- `max_concurrency` no longer frees a slot it never took, which raised the limit every time a check, cooldown or `MaxConcurrencyReached` rejected a command
+- A `tasks.loop` read through an instance (such as a cog's `self.my_loop`) is now stored on that instance, so `start()` and `cancel()` act on the same loop instead of a fresh copy on every read
+- `Loop.restart()` now waits for the cancelled run to finish and then starts again, instead of raising `RuntimeError: Task is already launched` and leaving the loop stopped
+- `Loop.start()` resets `current_loop` and `failed()`, so a finished `count` loop runs its full count again
+- `Context.reinvoke()` works like the equivalent: it skips checks, cooldowns, concurrency limits and the error handlers, honours `call_hooks` and `restart`, and reads the arguments again from the message, so a reinvoked command gets its arguments instead of raising `MissingRequiredArgument`. With `restart=False` it reads only the current command's arguments again, from their start, and the context's parsing state is put back afterwards
+- `Bot.add_cog()` awaits `cog_load()` before registering anything, so a `cog_load()` that raises no longer leaves the cog's commands and listeners half-added; a name clash that appears while `cog_load()` runs calls `cog_unload()` and raises
+- A cog subclass that redefines a command or listener method replaces the parent's instead of registering both, which raised `CommandRegistrationError`
+- On Python 3.10, a converter instance (such as `clean_content()`) or `Greedy[...]` annotation in a module with `from __future__ import annotations` no longer makes every annotation of the command fall back to plain text
+- The example bots' `requirements.txt` now install the rework from GitHub instead of looking up `fluxer.py>=0.5.0` on PyPI, and every example reads the token from the `FLUXER_TOKEN` environment variable instead of a hard-coded string
+
+### Breaking
+
+- `Channel.flags` is now a `ChannelFlags` instead of an `int`; it still compares equal to the integer mask, but bit operations need `int(channel.flags)`, or use its `pinned`, `require_tag` and `hide_media_download_options` properties
+- `ShardInfo` is no longer a dataclass built from `id` and `shard_count`; get it from `AutoShardedClient.get_shard()` or `shards` instead of constructing it
+- An `int` command parameter now takes the number as written, so negative numbers work and mentions such as `<@123>` fail with `BadArgument`; annotate the parameter with `commands.IDConverter` (or `fluxer.User`, `fluxer.Role`, ...) if it should accept a mention
+- Groups with the default `invoke_without_command=False` now run their checks and callback before a matched subcommand, and run their callback instead of raising `CommandNotFound` when no subcommand matches; pass `invoke_without_command=True` to keep a matched subcommand running on its own
+- Before-invoke hooks now run in the order command, cog, bot (the bot's hook used to run first), and after-invoke hooks run even when the callback fails; check `ctx.command_failed` in an after hook that should only act on success
+- `commands.before_invoke()` and `commands.after_invoke()` now take the hook and return a decorator, like the equivalent; they used to mark the decorated function itself and had no effect
+- `Command.params` now leaves out `self` and the context, like `clean_params`; a callback with no parameters must now take the context
+- A task loop without an `error` handler now logs each exception on the `fluxer.ext.tasks` logger instead of dropping it silently; register an `error` handler to replace the logging
+- `tasks.loop()` raises `ValueError` for `count` of 0 or less and for a negative interval, and `before_loop`, `after_loop` and `error` raise `TypeError` for a function that isn't `async def`
+- `Context.reinvoke()` raises `ValueError` for a context without a command instead of returning `None`, and raises errors to the caller instead of sending them to the error handlers
+- `Command.can_run()` raises `DisabledCommand` for a disabled command before running any check, like the equivalent, so help listings that verify checks leave disabled commands out
+- `Bot.remove_cog()` awaits `cog_unload()` after removing the cog's commands, listeners and global checks (it used to run first), and removes them even if `cog_unload()` raises
+- A cog command or listener method whose name starts with `cog_` or `bot_`, or a command wrapped in `staticmethod`, raises `TypeError` when the class is defined; pass the command name instead, as in `@commands.command(name="bot_info")`
+- `Cog.listener()` raises `TypeError` when used without parentheses or on a function that isn't `async def`; it used to accept both, and without parentheses the method was silently replaced
+- Removed the empty `fluxer.shard.Shard`, `EventType` and `EventItem` placeholders from the module's exports; they did nothing, so drop any imports of them
+
+### Documentation
+
+- Added an API reference to the docs site, generated from the docstrings with mkdocstrings: one page per area (clients, models, data classes, enums, exceptions, `fluxer.ext.commands`, `fluxer.ext.tasks`), with summary tables, signatures, cross-reference links and an aliases table
+- Reorganised the docs site into "Getting started", "Guide" and "API reference" tabs with landing pages, and added hover tooltips for common terms; old page URLs redirect to the new ones
+- Added an event reference page listing every event with its arguments, and a check that fails when a public class or function is missing from the API reference
+- Rewrote the docstrings across the whole package so the API reference says what each attribute, property and method does, which permissions it needs, which errors it raises and where it differs from the equivalent
+- Added a migration guide page for bots ported from other libraries
+- Added guide pages for guilds and members, roles, emojis and stickers, webhooks, invites and audit logs, embeds and files, permissions, voice, presence and utilities, linked from the matching API reference pages, and an "Extensions" section with guides for `fluxer.ext.commands` (commands, converters, checks, cogs, the help command and errors) and `fluxer.ext.tasks`
+- The docs now build with Zensical 0.1, which needs Python 3.11 or newer; the docs dependencies are skipped on Python 3.10
+- Documented custom command prefixes on the "Quick Start" page: prefix lists, `commands.when_mentioned_or()`, sync or async prefix functions for per-community prefixes, and overriding `Bot.get_prefix()`
+- Added an "Installation" page covering the rework install, the `voice` and `rich` extras, ffmpeg and keeping the bot token in an environment variable, and the "Quick Start" example now reads the token from `FLUXER_TOKEN`
+- Extended the "Messages" guide with sending, editing and deleting, `history()`, `purge()` and `delete_messages()`, pins, the typing indicator and message search
+- Extended the "Channels" guide with getting, editing and deleting channels and DMs, and the "Guilds and members" guide with `fetch_user_profile()`, `request_guild_counts()`, `request_channel_member_counts()` and guild discovery
+- Fixed the heading levels on the "Library overview" page and added guide links to the data classes, exceptions and search reference pages
+- Added a "Running your bot" guide page covering `run()` and `start()`, `setup_hook()`, running next to other asyncio code, `close()`, reconnects, `max_retries`, `retry_forever` and `instance_url`
+- Added "Examples" and "FAQ" pages to "Getting started", and a "Changelog" tab that shows this file
+- Documented `fluxer.utils.TimestampStyle` and `fluxer.__version__` on the "Utilities" reference page
+- The docs and docstrings now call the matching name or behavior in the library fluxer.py is modeled on "the equivalent" ("The equivalent name for `is_announcement`", "unlike the equivalent"); the migration page explains the term, and longer comparisons sit in boxes on the guide pages
+
 ## [0.5.0-alpha.6] (development) - 2026-11-20
 
 ### Added
 
-- Gateway events now use discord.py's names and arguments wherever Fluxer has the feature, with many new events (reactions, raw message events, guild availability, channels, members, presence, typing, invites, audit log, connection and debug events); see the "Events" docs page for the full list
+- Gateway events now use the equivalent names and arguments wherever Fluxer has the feature, with many new events (reactions, raw message events, guild availability, channels, members, presence, typing, invites, audit log, connection and debug events); see the "Events" docs page for the full list
 - Added threads: thread events and caching, `Channel.create_thread()`, `Message.create_thread()`, `edit()`, `join()`, `leave()`, `add_user()`, `remove_user()`, `fetch_members()`, `archived_threads()`, `Guild.active_threads()`, `commands.ThreadConverter` and the thread permissions; see the new "Threads" docs page
 - Added `Channel.edit()` and `Channel.delete()`
 - Added member presence: `GuildMember.status`, `activity`, `activities`, `custom_status`, `is_on_mobile()` and `is_afk()`, with the `Status` enum and `CustomStatus` model
@@ -29,7 +125,7 @@
 
 ### Breaking
 
-- `on_command_error` now also runs after a command's own `@command.error` handler, as in discord.py; to skip handled errors, start it with `if ctx.command and ctx.command.has_error_handler(): return`
+- `on_command_error` now also runs after a command's own `@command.error` handler, like the equivalent; to skip handled errors, start it with `if ctx.command and ctx.command.has_error_handler(): return`
 - Exceptions raised in a command body reach error handlers wrapped in `CommandInvokeError`; use `error.original` for the exception
 - Events that passed raw payload dicts now pass models, and `on_member_remove`, `on_message_delete` and `on_message_edit` fire only for cached objects; use the `on_raw_*` events or `on_<name>_data` for every payload, and see the "Events" docs page for each signature
 - `on_message_edit` receives `(before, after)` and `on_voice_state_update` receives `(member, before, after)`; update the handler signatures

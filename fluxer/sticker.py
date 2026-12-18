@@ -1,7 +1,4 @@
-"""Sticker helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `Sticker` model for guild stickers."""
 
 from __future__ import annotations
 
@@ -17,20 +14,26 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class Sticker(_AssetBacked):
-    """Sticker data and behaviour.
+    """A sticker that a guild stores for its members to send with messages.
+
+    You get these from `Guild.stickers`, `Guild.fetch_stickers()` or
+    `Guild.clone_sticker()`; don't create them yourself.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        name: Name to assign or resolve in this operation.
-        guild_id: Guild identity retained from the payload or operation context.
-        description: Sticker description, or an empty string when none is stored.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        tags: Tags used by this operation.
-        animated: Animated used by this operation.
-        asset: The sticker image.
-        url: URL of the sticker image.
-        nsfw: Whether the sticker is classified as explicit.
-        user: User object or identity used by the operation.
+        id: The sticker's ID.
+        name: The sticker's name (2-30 characters).
+        guild_id: The ID of the guild that owns the sticker, or `None` when the
+            payload didn't say.
+        description: The sticker's description, or an empty string when it has
+            none.
+        raw_data: The payload the sticker was built from, kept for fields this
+            model doesn't parse. Hidden from `repr()`.
+        tags: The sticker's tags (at most 10).
+        animated: Whether the sticker image is animated.
+        nsfw: Whether the payload marks the sticker as explicit. `False` when the
+            field is missing.
+        user: The account that uploaded the sticker. Fluxer only sends it when
+            listing a guild's stickers, so it is usually `None` elsewhere.
     """
 
     id: int
@@ -52,15 +55,15 @@ class Sticker(_AssetBacked):
         *,
         guild_id: int | None = None,
     ) -> Sticker:
-        """Build a Sticker from its decoded payload.
+        """Build a sticker from an API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
-            guild_id: Identity of the guild used by this operation.
+            data: The sticker payload.
+            http: The HTTP client to bind, or `None` for an unbound sticker.
+            guild_id: The owning guild's ID; overrides `guild_id` in the payload.
 
         Returns:
-            A parsed Sticker instance.
+            The parsed sticker.
         """
         return cls(
             id=int(data["id"]),
@@ -80,13 +83,19 @@ class Sticker(_AssetBacked):
         )
 
     async def delete(self, *, reason: str | None = None) -> None:
-        """Delete.
+        """Delete this sticker from its guild.
+
+        The uploader needs `CREATE_EXPRESSIONS`; anyone else needs
+        `MANAGE_EXPRESSIONS`.
 
         Args:
-            reason: Audit-log reason forwarded when the underlying operation supports it.
+            reason: The reason shown in the guild's audit log.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The sticker has no HTTP client or no `guild_id`.
+            Forbidden: You don't have permission to delete the sticker.
+            NotFound: The sticker doesn't exist.
+            HTTPException: Deleting the sticker failed.
         """
         if self._http is None or self.guild_id is None:
             raise RuntimeError("Sticker is not bound to a guild HTTP client")
@@ -94,31 +103,22 @@ class Sticker(_AssetBacked):
 
     @property
     def asset(self) -> Asset:
-        """The sticker image.
+        """The sticker image as an `Asset`.
 
-        Returns:
-            The image asset; animated stickers request animated output.
+        For animated stickers the asset requests the animated image.
         """
         return Asset._from_sticker(self._http, self.id, self.animated)
 
     @property
     def url(self) -> str:
-        """URL of the sticker image.
-
-        Returns:
-            The image URL.
-        """
+        """The URL of the sticker image."""
         return self.asset.url
 
     def _require_asset(self) -> Asset:
         return self.asset
 
     def __str__(self) -> str:
-        """Return the object's user-facing text representation.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return the sticker's name."""
         return self.name
 
 

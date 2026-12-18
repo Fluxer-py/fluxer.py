@@ -1,7 +1,4 @@
-"""Partial emoji helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Re-exports `PartialEmoji`, the lightweight emoji used in reactions."""
 
 from __future__ import annotations
 

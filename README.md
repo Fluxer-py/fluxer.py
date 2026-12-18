@@ -23,7 +23,7 @@ Although this branch is **not intended for production use**, it can be used to b
 
 ---
 
-A Python API wrapper for [Fluxer](https://fluxer.app).
+A Python API wrapper for [Fluxer](https://fluxer.com).
 
 Build bots and automated clients with a clean, type-safe, and
 event-driven architecture.

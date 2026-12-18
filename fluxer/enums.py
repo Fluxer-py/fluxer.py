@@ -1,6 +1,7 @@
-"""Documented Fluxer protocol values and retained compatibility aliases.
+"""Enumerations of Fluxer protocol values.
 
-This module documents the existing implementation and its supported public surface.
+Covers gateway opcodes and close codes, channel, message and webhook types,
+presence statuses and permission bits.
 """
 
 from __future__ import annotations
@@ -14,11 +15,36 @@ import enum
 
 
 class GatewayOpcode(enum.IntEnum):
-    """Gateway opcodes define the type of payload being sent/received.
+    """Gateway opcodes: the ``op`` field that says what a gateway payload is.
+
+    The client sends and handles these for you; you only need them when working
+    with raw gateway payloads.
 
     Attributes:
-        name: Symbolic name of this enumeration member.
-        value: Numeric wire or compatibility value of this member.
+        DISPATCH: Server to client. An event, named in ``t``.
+        HEARTBEAT: Both ways. Keeps the connection alive.
+        IDENTIFY: Client to server. Starts a new session.
+        PRESENCE_UPDATE: Client to server. Sets the session's status and custom
+            status.
+        VOICE_STATE_UPDATE: Client to server. Joins, moves between or leaves voice
+            channels.
+        RESERVED_5: Reserved (Voice Server Ping). The gateway closes a client
+            that sends it.
+        VOICE_SERVER_PING: Deprecated alias of `RESERVED_5`. Never send it.
+        RESUME: Client to server. Restores a dropped session.
+        RECONNECT: Server to client. The client should reconnect and resume.
+        REQUEST_GUILD_MEMBERS: Client to server. Asks for a guild's members.
+        INVALID_SESSION: Server to client. The session is invalid; identify again.
+        HELLO: Server to client. Sent on connect, with the heartbeat interval.
+        HEARTBEAT_ACK: Server to client. Acknowledges a heartbeat.
+        RESERVED_12: Server to client. Gateway Error: a refused voice join.
+        GATEWAY_ERROR: Alias of `RESERVED_12`.
+        LAZY_REQUEST: Client to server. Subscribes to guild member list and
+            channel updates.
+        REQUEST_GUILD_COUNTS: Client to server. Asks for guild member and
+            presence counts.
+        REQUEST_CHANNEL_MEMBER_COUNTS: Client to server. Asks for channel member
+            counts.
     """
 
     DISPATCH = 0  # Server -> Client: An event was dispatched
@@ -50,21 +76,15 @@ class GatewayOpcode(enum.IntEnum):
 
 
 class Intents(enum.IntFlag):
-    """Deprecated compatibility masks retained for existing imports.
+    """Deprecated gateway intent flags, kept so existing code still imports.
 
-    Fluxer does not accept an intents field and these values do not control
-    event delivery. Explicit masks supplied to Client emit DeprecationWarning.
+    Fluxer has no intents: identify has no intents field and these values don't
+    change which events you receive. Passing `intents=` to `Client` emits a
+    `DeprecationWarning`. To limit the events a session receives, use Fluxer's
+    event filtering instead.
 
-    Usage:
-        intents = Intents.GUILDS | Intents.GUILD_MESSAGES
-        intents = Intents.default()
-        intents = Intents.all()
-
-
-
-    Attributes:
-        name: Symbolic name of this enumeration member.
-        value: Numeric wire or compatibility value of this member.
+    The members keep the equivalent names and bit values (`GUILDS`, `GUILD_MEMBERS`,
+    `GUILD_MESSAGES`, `MESSAGE_CONTENT` and so on), and combine with ``|``.
     """
 
     GUILDS = 1 << 0
@@ -86,10 +106,13 @@ class Intents(enum.IntFlag):
 
     @classmethod
     def default(cls) -> Intents:
-        """Return the legacy default compatibility mask.
+        """Return the flags the equivalent enables by default.
+
+        That is every flag except `GUILD_MEMBERS`, `GUILD_PRESENCES` and
+        `MESSAGE_CONTENT`.
 
         Returns:
-            The result of this operation.
+            The combined flags. They have no effect on Fluxer.
         """
         value = cls(0)
         for intent in cls:
@@ -103,10 +126,10 @@ class Intents(enum.IntFlag):
 
     @classmethod
     def all(cls) -> Intents:
-        """Returns all intents enabled.
+        """Return every flag combined.
 
         Returns:
-            The result of this operation.
+            The combined flags. They have no effect on Fluxer.
         """
         value = cls(0)
         for intent in cls:
@@ -115,10 +138,10 @@ class Intents(enum.IntFlag):
 
     @classmethod
     def none(cls) -> Intents:
-        """Returns no intents.
+        """Return an empty set of flags.
 
         Returns:
-            The result of this operation.
+            A value of ``0``.
         """
         return cls(0)
 
@@ -129,10 +152,27 @@ class Intents(enum.IntFlag):
 
 
 class GatewayCloseCode(enum.IntEnum):
-    """WebSocket close codes the Fluxer gateway may send.
+    """WebSocket close codes the Fluxer gateway sends when it closes a connection.
+
+    The client reconnects on its own unless `is_reconnectable` is `False`.
 
     Attributes:
-        is_reconnectable: Whether the bot should attempt to reconnect after this close code.
+        UNKNOWN_ERROR: Something went wrong on the gateway; reconnect.
+        UNKNOWN_OPCODE: The client sent an unknown or server-only opcode.
+        DECODE_ERROR: The client sent a payload that couldn't be decoded.
+        NOT_AUTHENTICATED: The client sent a command before identifying.
+        AUTHENTICATION_FAILED: The token is invalid. Not reconnectable.
+        ALREADY_AUTHENTICATED: The client identified or resumed twice.
+        INVALID_SEQ: The sequence sent in a heartbeat or resume was invalid.
+        RATE_LIMITED: The client sent payloads too quickly.
+        SESSION_TIMED_OUT: No heartbeat was received in time.
+        INVALID_SHARD: The identify ``shard`` pair was invalid. Not reconnectable.
+        SHARDING_REQUIRED: The bot is in too many guilds for one session and must
+            shard. Not reconnectable.
+        INVALID_API_VERSION: The gateway API version is missing or unsupported.
+            Not reconnectable.
+        ACK_BACKPRESSURE: Legacy name for code 4013, which the Fluxer docs don't
+            list.
     """
 
     UNKNOWN_ERROR = 4000
@@ -151,10 +191,10 @@ class GatewayCloseCode(enum.IntEnum):
 
     @property
     def is_reconnectable(self) -> bool:
-        """Whether the bot should attempt to reconnect after this close code.
+        """Whether the client should reconnect after this close code.
 
-        Returns:
-            Whether the documented condition holds for the current state.
+        `False` for `AUTHENTICATION_FAILED`, `INVALID_SHARD`, `SHARDING_REQUIRED`
+        and `INVALID_API_VERSION`, which reconnecting can't fix.
         """
         non_reconnectable = {
             self.AUTHENTICATION_FAILED,
@@ -171,11 +211,24 @@ class GatewayCloseCode(enum.IntEnum):
 
 
 class ChannelType(enum.IntEnum):
-    """Channel Type data and behaviour.
+    """The type of a channel, as found in `Channel.type`.
 
     Attributes:
-        name: Symbolic name of this enumeration member.
-        value: Numeric wire or compatibility value of this member.
+        GUILD_TEXT: A guild text channel.
+        DM: A direct message between two users.
+        GUILD_VOICE: A guild voice channel, which also has messages.
+        GROUP_DM: A group direct message.
+        GUILD_CATEGORY: A guild category that holds other channels.
+        GUILD_ANNOUNCEMENT: A text channel whose messages can be published to the
+            channels that follow it.
+        ANNOUNCEMENT_THREAD: A thread in an announcement channel.
+        PUBLIC_THREAD: A thread anyone who can view the parent channel can see.
+        PRIVATE_THREAD: A thread only its members and thread moderators can see.
+        GUILD_FORUM: A channel of posts (threads), with no messages of its own.
+        GUILD_MEDIA: A forum channel that can hide media download options.
+        GUILD_LINK: A guild channel that links to a URL and has no messages.
+        NOTES: The current user's personal notes channel, whose ID is the user's
+            ID.
     """
 
     GUILD_TEXT = 0
@@ -202,8 +255,96 @@ THREAD_CHANNEL_TYPES = frozenset(
 )
 
 
+class MessageReferenceType(enum.IntEnum):
+    """The kind of a message reference; works like the equivalent.
+
+    Attributes:
+        default: A reply, a published copy's source or a thread start.
+        reply: Alias of ``default``.
+        forward: A forward; the content arrives in ``message_snapshots``.
+    """
+
+    default = 0
+    reply = 0
+    forward = 1
+
+
+class MessageType(enum.IntEnum):
+    """The type of a message, as found in `Message.type`, with the equivalent names.
+
+    Fluxer can only edit, pin or reply to ``default`` and ``reply`` messages.
+
+    Attributes:
+        default: An ordinary message.
+        recipient_add: Someone was added to a group DM or thread.
+        recipient_remove: Someone was removed from a group DM or thread.
+        call: A call in a private channel.
+        channel_name_change: A group DM or thread was renamed.
+        channel_icon_change: A group DM icon was changed.
+        pins_add: A message was pinned.
+        new_member: A member joined.
+        channel_follow_add: The channel started following an announcement channel.
+        thread_created: A thread was created from the channel.
+        reply: A reply to another message.
+        thread_starter_message: The first message of a thread started from a
+            message.
+    """
+
+    default = 0
+    recipient_add = 1
+    recipient_remove = 2
+    call = 3
+    channel_name_change = 4
+    channel_icon_change = 5
+    pins_add = 6
+    new_member = 7
+    channel_follow_add = 12
+    thread_created = 18
+    reply = 19
+    thread_starter_message = 21
+
+
+class WebhookType(enum.IntEnum):
+    """The kind of a webhook, as found in `Webhook.type`.
+
+    Attributes:
+        incoming: Posts the messages its token holder sends.
+        channel_follower: Posts copies of messages published in a followed
+            announcement channel; it has no token.
+    """
+
+    incoming = 1
+    channel_follower = 2
+
+
+class ForumOrderType(enum.IntEnum):
+    """Default sort order of posts in a forum or media channel.
+
+    Attributes:
+        latest_activity: Sort posts by latest activity.
+        creation_date: Sort posts by creation time.
+    """
+
+    latest_activity = 0
+    creation_date = 1
+
+
+class ForumLayoutType(enum.IntEnum):
+    """Default layout of posts in a forum channel; media channels ignore it.
+
+    Attributes:
+        not_set: No layout is set.
+        list_view: Show posts as a list.
+        gallery_view: Show posts as a grid of tiles.
+    """
+
+    not_set = 0
+    list_view = 1
+    gallery_view = 2
+
+
 class Status(str, enum.Enum):
-    """Published presence status of a user, as carried by Presence Update.
+    """A user's presence status, as published to other users.
 
     A user who selected ``invisible`` is published as ``offline``, so
     ``invisible`` is only ever seen on the current user's own settings.
@@ -225,11 +366,7 @@ class Status(str, enum.Enum):
     offline = "offline"
 
     def __str__(self) -> str:
-        """Return the wire value, matching discord.py's ``str(status)``.
-
-        Returns:
-            The status string, such as ``"online"``.
-        """
+        """Return the status string, such as ``"online"``, like the equivalent."""
         return self.value
 
 
@@ -239,19 +376,79 @@ class Status(str, enum.Enum):
 
 
 class Permissions(enum.IntFlag):
-    """Permission bitfield flags for guild roles and channel overwrites.
+    """Permission bits, as stored on roles and channel overwrites.
 
-    Each member maps to a single bit in the permission integer stored on a
-    role or channel overwrite.  Use bitwise operators to combine or test flags:
+    Each member is one bit of a permission integer. Combine them with ``|`` and
+    test them with ``&``:
 
-        Permissions.SEND_MESSAGES | Permissions.READ_MESSAGE_HISTORY
-        bool(role_permissions & Permissions.ADMINISTRATOR)
+    ```python
+    perms = Permissions.SEND_MESSAGES | Permissions.READ_MESSAGE_HISTORY
+    can_ban = bool(role.permissions & Permissions.BAN_MEMBERS)
+    ```
 
-
+    Note:
+        `MANAGE_THREADS`, `CREATE_PUBLIC_THREADS`, `CREATE_PRIVATE_THREADS`,
+        `SEND_MESSAGES_IN_THREADS` and `VIEW_CHANNEL_MEMBERS` are feature-gated
+        on Fluxer: the API only accepts them in a request that declares the
+        feature they belong to.
 
     Attributes:
-        name: Symbolic name of this enumeration member.
-        value: Numeric wire or compatibility value of this member.
+        CREATE_INSTANT_INVITE: Create invites to guild channels.
+        CREATE_INVITE: Alias of `CREATE_INSTANT_INVITE`.
+        KICK_MEMBERS: Remove members from the guild.
+        BAN_MEMBERS: Ban and unban members.
+        ADMINISTRATOR: Grants every permission and ignores channel overwrites.
+        MANAGE_CHANNELS: Create, edit, reorder and delete guild channels.
+        MANAGE_GUILD: Edit guild settings, invites, the vanity URL and discovery.
+        ADD_REACTIONS: Add new reactions to messages.
+        VIEW_AUDIT_LOG: Read the guild audit log.
+        PRIORITY_SPEAKER: Use priority speaker in voice channels (enforced by the
+            client app).
+        STREAM: Share your screen or camera in voice channels.
+        VIEW_CHANNEL: See a channel.
+        SEND_MESSAGES: Send messages, create forum posts and publish your own
+            announcements.
+        SEND_TTS_MESSAGES: Send text-to-speech messages.
+        MANAGE_MESSAGES: Delete other members' messages and reactions, bulk
+            delete messages, and edit other members' message flags and
+            attachments.
+        EMBED_LINKS: Have links in your messages expanded into embeds.
+        ATTACH_FILES: Attach files to messages.
+        READ_MESSAGE_HISTORY: Read messages older than the guild's message
+            history cutoff (or any past message when there is no cutoff).
+        MENTION_EVERYONE: Use the ``@everyone`` and ``@here`` mentions.
+        USE_EXTERNAL_EMOJIS: Use emojis from other guilds.
+        USE_EXTERNAL_STICKERS: Use stickers from other guilds.
+        MODERATE_MEMBERS: Time out members.
+        CREATE_EXPRESSIONS: Create emojis and stickers, and edit or delete your
+            own.
+        PIN_MESSAGES: Pin and unpin messages.
+        BYPASS_SLOWMODE: Ignore the channel's slowmode.
+        UPDATE_RTC_REGION: Change the voice region of a voice channel.
+        VIEW_CHANNEL_MEMBERS: See a channel's member list. Feature-gated.
+        MANAGE_THREADS: Archive, lock, rename and delete threads, and see every
+            private thread. Feature-gated.
+        CREATE_PUBLIC_THREADS: Start public and announcement threads.
+            Feature-gated.
+        CREATE_PRIVATE_THREADS: Start private threads. Feature-gated.
+        SEND_MESSAGES_IN_THREADS: Send messages in threads and add members to
+            them. Feature-gated.
+        CONNECT: Connect to voice channels.
+        SPEAK: Talk in voice channels.
+        MUTE_MEMBERS: Mute other members in voice channels.
+        DEAFEN_MEMBERS: Deafen other members in voice channels.
+        MOVE_MEMBERS: Move members between voice channels or disconnect them.
+        USE_VAD: Use voice activity detection instead of push-to-talk (enforced
+            by the client app).
+        USE_VOICE_ACTIVITY_DETECTION: Alias of `USE_VAD`.
+        CHANGE_NICKNAME: Change your own nickname.
+        MANAGE_NICKNAMES: Change other members' nicknames.
+        MANAGE_ROLES: Manage and assign roles below your highest role, and edit
+            channel permission overwrites.
+        MANAGE_WEBHOOKS: Create, edit and delete webhooks, and follow
+            announcement channels.
+        MANAGE_EXPRESSIONS: Edit and delete emojis and stickers other members
+            created.
     """
 
     # -- General --
@@ -311,6 +508,11 @@ __all__ = (
     "Intents",
     "GatewayCloseCode",
     "ChannelType",
+    "MessageReferenceType",
+    "MessageType",
+    "WebhookType",
+    "ForumOrderType",
+    "ForumLayoutType",
     "Permissions",
     "Status",
 )

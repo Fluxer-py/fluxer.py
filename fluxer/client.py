@@ -1,6 +1,6 @@
-"""Client lifecycle, parsed dispatches, bounded caches, and event handling.
+"""The `Client` class: the connection to Fluxer, its caches and its event system.
 
-This module documents the existing implementation and its supported public surface.
+For a bot with prefix commands, use `fluxer.ext.commands.Bot`, which builds on it.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import asyncio
 import logging
 import warnings
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
 if TYPE_CHECKING:
@@ -33,6 +33,7 @@ from .fluxer_models import (
 )
 from .gateway import Gateway
 from .http import HTTPClient
+from .invite import Invite
 from .mentions import AllowedMentions
 from .models import Channel, Guild, Message, User, UserProfile, VoiceState, Webhook
 from .models.member import GuildMember
@@ -44,20 +45,76 @@ log = logging.getLogger(__name__)
 EventHandler = Callable[..., Coroutine[Any, Any, None]]
 
 
-class Client:
-    """Low-level client that connects to Fluxer and dispatches events.
+def _validate_shard_count(shard_count: int | None) -> None:
+    """Check a shard count against Fluxer's documented 1 to 16,384 range."""
+    if shard_count is not None and not 1 <= shard_count <= 16384:
+        raise ValueError("shard_count must be from 1 to 16384")
 
-    This gives you full control over the gateway lifecycle.
-    For command bots, use the bot class from ``fluxer.ext.commands``.
+
+_MAX_IGNORED_EVENTS = 256
+# The session needs these to start and resume, so they can never be ignored.
+_REQUIRED_EVENTS = frozenset({"READY", "RESUMED"})
+
+
+def _normalize_ignored_events(events: Iterable[str] | None) -> tuple[str, ...]:
+    """Validate an `ignored_events` value and return it upper-cased, without duplicates."""
+    if events is None:
+        return ()
+    if isinstance(events, str):
+        raise TypeError("ignored_events must be an iterable of event names, not a str")
+    names: dict[str, None] = {}
+    for event in events:
+        if not isinstance(event, str):
+            raise TypeError(
+                f"ignored_events entries must be str, not {type(event).__name__}"
+            )
+        name = event.strip().upper()
+        if not name or not all(c.isalnum() or c == "_" for c in name):
+            raise ValueError(f"{event!r} is not a Dispatch event name")
+        if name in _REQUIRED_EVENTS:
+            raise ValueError(f"{name} can't be ignored; the session needs it")
+        names[name] = None
+    if len(names) > _MAX_IGNORED_EVENTS:
+        raise ValueError(
+            f"ignored_events can list at most {_MAX_IGNORED_EVENTS} events"
+        )
+    return tuple(names)
+
+
+def _invite_code(value: str) -> str:
+    """Return the invite code from a bare code or an invite link.
+
+    A link's code is its last path segment; a query string or fragment is ignored.
+    """
+    value = value.strip()
+    if "/" not in value:
+        return value
+    path = value.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return path.rsplit("/", 1)[-1]
+
+
+class Client:
+    """A connection to Fluxer that keeps a cache and dispatches events.
+
+    It opens one Gateway session, keeps guilds, channels, members, messages and
+    voice states cached from Gateway events, and calls your `on_*` handlers.
+    Start it with `run()` (blocking) or `await start()`. For a bot with prefix
+    commands, use `fluxer.ext.commands.Bot`, a subclass with a command framework.
 
     Attributes:
-        intents: Deprecated compatibility mask; it does not filter Fluxer Gateway events.
-        api_url: Already-versioned REST override, or the base resolved after discovery.
-        instance_url: Origin used for unauthenticated instance discovery.
-        user: The bot user, available after the READY event.
-        guilds: List of guilds the bot is in (populated from READY + GUILD_CREATE).
-        loop: Return the active asyncio event loop.
-        cached_messages: Messages currently retained by the in-memory message cache.
+        intents: The deprecated `intents` value passed in, or `Intents.default()`.
+            It is kept for compatibility only; Fluxer has no intents and
+            receives every event.
+        api_url: The versioned REST base URL, such as `https://api.example.com/v1`.
+            It is the `api_url` you passed (or `None`) until `start()` runs
+            instance discovery and fills in the discovered URL.
+        instance_url: The instance origin used for discovery, or `None` to use
+            the official instance (unless `api_url` was given).
+        shard_id: The shard this client runs, or `None` when it isn't sharded.
+        shard_count: The total number of shards, or `None` when it isn't sharded.
+        ignored_events: The Dispatch event names Fluxer doesn't send to this
+            client, upper-cased and without duplicates. Empty when nothing is
+            ignored.
     """
 
     def __init__(
@@ -73,22 +130,70 @@ class Client:
         max_private_channels: int | None | UnsetType = UNSET,
         enable_debug_events: bool = False,
         allowed_mentions: AllowedMentions | None = None,
+        shard_id: int | None = None,
+        shard_count: int | None = None,
+        ignored_events: Iterable[str] | None = None,
     ) -> None:
-        """Initialize the client with the supplied configuration.
+        """Create a client. Every argument is keyword-only and optional.
 
         Args:
-            intents: Deprecated compatibility mask; Fluxer does not use intents to filter events.
-            api_url: Already-versioned REST service override, including any instance path prefix.
-            instance_url: Origin publishing the unauthenticated Fluxer discovery document.
-            max_retries: Maximum retries after the initial request; zero disables retries.
-            retry_forever: Whether replayable transient failures may retry without a ceiling.
-            max_messages: Max messages used by this operation.
-            cache_members: Whether guilds retain member objects.
-            max_private_channels: Private-channel bound; defaults to 128 for bots and unlimited for user accounts. None disables the bound.
-            enable_debug_events: Whether to dispatch ``on_socket_raw_receive``,
-                ``on_socket_raw_send``, and ``on_socket_event_type``.
-            allowed_mentions: Mention policy applied to every message sent; a
-                per-message ``allowed_mentions`` is merged over it.
+            intents: Deprecated; passing it emits a `DeprecationWarning`. Fluxer
+                has no Gateway intents, so this filters nothing. Defaults to
+                `None`.
+            api_url: A versioned REST base URL to use instead of the one from
+                instance discovery, such as `https://api.example.com/v1`
+                (include any path prefix). Must be an absolute `http`/`https`
+                URL without credentials, query or fragment. Defaults to `None`.
+            instance_url: The origin of the Fluxer instance to connect to, such
+                as `https://chat.example.com`. The client reads
+                `/.well-known/fluxer` there to find the API and Gateway URLs.
+                Defaults to `None`, which means the official instance
+                (`https://fluxer.com`) unless `api_url` is given.
+            max_retries: How many times a failed HTTP request is retried after
+                the first attempt, for rate limits (429), server errors (5xx) and
+                connection errors. `0` disables retries. Defaults to `5`.
+            retry_forever: Whether requests that can be safely resent keep
+                retrying with no limit, ignoring `max_retries`. Defaults to
+                `False`.
+            max_messages: How many messages the message cache keeps; the oldest
+                are dropped first. `0` or less disables the cache, so
+                `get_message()` and edit/delete events for old messages see
+                nothing cached. Defaults to `1000`.
+            cache_members: Whether guilds keep members in the cache between
+                events. With `False`, members are still built for the events
+                that carry them, but `Guild.members` stays mostly empty.
+                Defaults to `True`.
+            max_private_channels: How many DM and group DM channels to keep
+                cached; the least recently used are dropped first. `None` means
+                no limit. When omitted, the limit is 128 for bots and none for
+                user accounts.
+            enable_debug_events: Whether to dispatch the debug events
+                `on_socket_raw_receive`, `on_socket_raw_send` and
+                `on_socket_event_type`. Defaults to `False`.
+            allowed_mentions: The default mention policy for every message this
+                client sends. A per-message `allowed_mentions` is merged over
+                it. Defaults to `None` (Fluxer's defaults).
+            shard_id: The shard this client runs, from `0` to
+                `shard_count - 1`. It receives only the guilds that shard owns.
+                Pass it together with `shard_count`. To run several shards in
+                one process, use `AutoShardedClient` instead.
+            shard_count: The total number of shards across all processes, from
+                1 to 16,384. Pass it together with `shard_id`.
+            ignored_events: Gateway Dispatch event names that Fluxer should not
+                send to this client, such as `["TYPING_START",
+                "PRESENCE_UPDATE"]`. This is Fluxer's replacement for intents:
+                the events are dropped on the server, so their handlers never
+                run and the cache doesn't see them. Names are case-insensitive;
+                at most 256. Fluxer still sends `MESSAGE_CREATE` for messages
+                that mention the bot directly or use `@here`/`@everyone`.
+                Defaults to `None` (receive everything).
+
+        Raises:
+            TypeError: `ignored_events` is a `str` or has an entry that isn't one.
+            ValueError: Only one of `shard_id` and `shard_count` was given, they
+                are out of range, `max_private_channels` is negative, or
+                `ignored_events` has an invalid name, `READY` or `RESUMED`, or
+                more than 256 events.
         """
         if intents is not None:
             warnings.warn(
@@ -125,6 +230,17 @@ class Client:
         self._retry_forever = retry_forever
         self._enable_debug_events = enable_debug_events
         self.allowed_mentions = allowed_mentions
+        self._token: str | None = None
+        if (shard_id is None) != (shard_count is None):
+            raise ValueError("shard_id and shard_count must be passed together")
+        _validate_shard_count(shard_count)
+        if shard_id is not None and shard_count is not None:
+            if not 0 <= shard_id < shard_count:
+                raise ValueError("shard_id must be from 0 to shard_count - 1")
+        self.shard_id: int | None = shard_id
+        self.shard_count: int | None = shard_count
+        self._state.shard_count = shard_count
+        self.ignored_events: tuple[str, ...] = _normalize_ignored_events(ignored_events)
 
     @property
     def _user(self) -> User | None:
@@ -136,31 +252,29 @@ class Client:
 
     @property
     def user(self) -> User | None:
-        """The bot user, available after the READY event.
+        """The user this client is logged in as.
 
-        Returns:
-            The result of this operation.
+        `None` until READY has been received.
         """
         return self._user
 
     @property
     def allowed_mentions(self) -> AllowedMentions | None:
-        """Mention policy applied to every message this client sends.
+        """The default mention policy for every message this client sends.
 
-        Returns:
-            The policy, or None when messages use Fluxer's defaults.
+        `None` means Fluxer's defaults. Assign a new `AllowedMentions` to change it.
         """
         return self._state.allowed_mentions
 
     @allowed_mentions.setter
     def allowed_mentions(self, value: AllowedMentions | None) -> None:
-        """Set the mention policy applied to every message this client sends.
+        """Set the default mention policy.
 
         Args:
-            value: The policy, or None to use Fluxer's defaults.
+            value: The policy, or `None` to use Fluxer's defaults.
 
         Raises:
-            TypeError: If value is not an ``AllowedMentions`` or None.
+            TypeError: `value` is not an `AllowedMentions` or `None`.
         """
         if value is not None and not isinstance(value, AllowedMentions):
             raise TypeError(
@@ -170,48 +284,41 @@ class Client:
 
     @property
     def latency(self) -> float:
-        """Gateway latency: seconds between a heartbeat and its acknowledgement.
+        """The Gateway latency: seconds between a heartbeat and its acknowledgement.
 
         Multiply by 1000 for milliseconds, e.g. ``round(bot.latency * 1000)``.
-
-        Returns:
-            The latest heartbeat round-trip time; ``float("inf")`` while connected
-            but before the first acknowledgement, and ``float("nan")`` when no
-            gateway connection has been started.
+        It is ``float("inf")`` while connected but before the first
+        acknowledgement, and ``float("nan")`` before any connection has started.
         """
         return float("nan") if self._gateway is None else self._gateway.latency
 
     @property
     def guilds(self) -> list[Guild]:
-        """List of guilds the bot is in (populated from READY + GUILD_CREATE).
+        """The cached guilds the client is in.
 
-        Returns:
-            The result of this operation.
+        Filled from READY and Guild Create events, so it is empty before then.
         """
         return list(self._guilds.values())
 
     def is_ready(self) -> bool:
-        """Return whether the READY event has been received.
+        """Return whether READY has been received on the current connection.
 
-        Returns:
-            Whether the documented condition holds for the current state.
+        It becomes `False` again when the client closes or starts over.
         """
         return self._ready.is_set()
 
     def is_closed(self) -> bool:
         """Return whether the client has been closed.
 
-        Returns:
-            Whether the documented condition holds for the current state.
+        `True` once `close()` has run, until the next `start()`.
         """
         return self._closed
 
     @property
     def loop(self) -> asyncio.AbstractEventLoop:
-        """Return the active asyncio event loop.
+        """The asyncio event loop the client runs on.
 
-        Returns:
-            The result of this operation.
+        This is the running loop when there is one.
         """
         try:
             return asyncio.get_running_loop()
@@ -219,10 +326,9 @@ class Client:
             return asyncio.get_event_loop()
 
     async def wait_until_ready(self) -> None:
-        """Wait until the client has received READY from the gateway.
+        """Wait until the client has received READY from the Gateway.
 
-        Returns:
-            None.
+        Useful in background tasks that need the cache filled first.
         """
         await self._ready.wait()
 
@@ -233,15 +339,35 @@ class Client:
         check: Callable[..., bool] | None = None,
         timeout: float | None = None,
     ) -> Any:
-        """Wait until a Fluxer event matching `check` is dispatched.
+        """Wait for the next dispatch of an event that passes `check`.
+
+        Works with every event the client fires, including custom ones sent
+        with `dispatch()`. The Events guide lists the event names and their
+        arguments.
+
+        Example:
+            ```python
+            def check(m):
+                return m.author.id == ctx.author.id and m.channel_id == ctx.channel.id
+
+            msg = await client.wait_for("message", check=check, timeout=30)
+            ```
 
         Args:
-            event: Event name used for registration or webhook callback headers.
-            check: Condition used to select a message or accept an event.
-            timeout: Maximum seconds to wait before raising a timeout error.
+            event: The event name, with or without the `on_` prefix, such as
+                `"message"` or `"reaction_add"`.
+            check: A regular (non-async) function called with the event's
+                arguments; return `True` to accept the event. `None` accepts the
+                first one.
+            timeout: The most seconds to wait. `None` waits forever.
 
         Returns:
-            The result of this operation.
+            The event's single argument, or a tuple of its arguments when it
+            has several (for example `(reaction, user)`).
+
+        Raises:
+            asyncio.TimeoutError: `timeout` passed without a matching event.
+            Exception: Whatever `check` raises is raised here.
         """
         event_name = event[3:] if event.startswith("on_") else event
         future: asyncio.Future[Any] = self.loop.create_future()
@@ -257,13 +383,13 @@ class Client:
                 self._waiters.pop(event_name, None)
 
     def get_guild(self, id: int | str) -> Guild | None:
-        """Get guild.
+        """Return a guild from the cache.
 
         Args:
-            id: Identity of the object used by this operation.
+            id: The guild ID.
 
         Returns:
-            The requested guild, or None when no matching value is available.
+            The guild, or `None` if it isn't cached or `id` isn't a valid ID.
         """
         try:
             return self._guilds.get(int(id))
@@ -271,13 +397,13 @@ class Client:
             return None
 
     def get_channel(self, id: int | str) -> Channel | None:
-        """Return a cached channel by ID, if available.
+        """Return a channel or thread from the cache.
 
         Args:
-            id: Identity of the object used by this operation.
+            id: The channel ID.
 
         Returns:
-            The requested channel, or None when no matching value is available.
+            The channel, or `None` if it isn't cached or `id` isn't a valid ID.
         """
         try:
             return self._state.get_channel(int(id))
@@ -287,14 +413,14 @@ class Client:
     def get_member(
         self, guild_id: int | str | None, user_id: int | str
     ) -> GuildMember | None:
-        """Return a cached guild member by guild and user ID, if available.
+        """Return a guild member from the cache.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            user_id: Identity of the user used by this operation.
+            guild_id: The guild ID. `None` returns `None`.
+            user_id: The member's user ID.
 
         Returns:
-            The requested member, or None when no matching value is available.
+            The member, or `None` if it isn't cached or an ID isn't valid.
         """
         try:
             guild_key = int(guild_id) if guild_id is not None else None
@@ -304,22 +430,21 @@ class Client:
         return self._state.get_member(guild_key, user_key)
 
     def get_message(self, message_id: int | str | None) -> Message | None:
-        """Return a cached message by ID, if available.
+        """Return a message from the message cache.
 
         Args:
-            message_id: Identity of the message used by this operation.
+            message_id: The message ID.
 
         Returns:
-            The requested message, or None when no matching value is available.
+            The message, or `None` if it isn't cached.
         """
         return self._state.get_message(message_id)
 
     @property
     def cached_messages(self) -> list[Message]:
-        """Messages currently retained by the in-memory message cache.
+        """The messages in the message cache, oldest first.
 
-        Returns:
-            The result of this operation.
+        Its size is capped by the `max_messages` constructor argument.
         """
         return list(self._state.messages.values())
 
@@ -328,25 +453,33 @@ class Client:
     # =========================================================================
 
     def event(self, func: EventHandler) -> EventHandler:
-        """Decorator to register an event handler.
+        """Register a coroutine as an event handler, named after the event.
 
-        The function name determines the event:
-            @bot.event
-            async def on_message(message):
-                ...
+        The function name picks the event:
 
-        Events use discord.py's names and arguments wherever Fluxer has the
-        same concept, for example on_message(message),
-        on_message_edit(before, after), on_reaction_remove(reaction, user)
-        and on_member_join(member). Every gateway dispatch is also delivered
-        as on_<lowercase_name>_data(payload). The full list is in the
-        "Events" page of the documentation.
+        ```python
+        @client.event
+        async def on_message(message):
+            ...
+        ```
+
+        Events use the equivalent names and arguments wherever Fluxer has the
+        same concept, for example `on_message(message)`,
+        `on_message_edit(before, after)`, `on_reaction_remove(reaction, user)`
+        and `on_member_join(member)`. Every Gateway dispatch is also delivered
+        as `on_<lowercase_name>_data(payload)`. The Events guide has the full
+        list. Unlike the equivalent, registering a second handler with the same
+        name adds it instead of replacing the first.
 
         Args:
-            func: Callable registered or applied by this helper.
+            func: The coroutine function to register. Its name must start
+                with `on_`.
 
         Returns:
-            The result of this operation.
+            `func` unchanged, so the decorator can be stacked.
+
+        Raises:
+            ValueError: The function name doesn't start with `on_`.
         """
         event_name = func.__name__
         if not event_name.startswith("on_"):
@@ -356,18 +489,20 @@ class Client:
         return func
 
     def on(self, event_name: str) -> Callable[[EventHandler], EventHandler]:
-        """Decorator to register an event handler with an explicit name.
+        """Return a decorator that registers a handler for a named event.
 
-        Usage:
-            @bot.on("message")
-            async def handle_msg(message):
-                ...
+        ```python
+        @client.on("message")
+        async def handle_msg(message):
+            ...
+        ```
 
         Args:
-            event_name: Event name dispatched to registered callbacks.
+            event_name: The event name without the `on_` prefix, such as
+                `"message"`.
 
         Returns:
-            The configured decorator or callback wrapper.
+            A decorator that registers the function and returns it unchanged.
         """
 
         def decorator(func: EventHandler) -> EventHandler:
@@ -377,33 +512,50 @@ class Client:
         return decorator
 
     def add_listener(self, func: EventHandler, name: str | None = None) -> None:
-        """Register an event callback under its name or an explicit event name.
+        """Register a coroutine function as a handler for an event.
+
+        A function can be registered for several events, and an event can have
+        any number of handlers.
 
         Args:
-            func: Coroutine callback to register.
-            name: Event handler name, such as ``on_message``.
+            func: The coroutine function to call when the event fires.
+            name: The event to listen to, with the `on_` prefix, such as
+                `"on_message"`. Defaults to the function's name.
         """
         self._event_handlers.setdefault(name or func.__name__, []).append(func)
 
     def remove_listener(self, func: EventHandler, name: str | None = None) -> None:
-        """Remove a previously registered event callback.
+        """Remove a handler registered with `add_listener()`, `listen()` or `event`.
+
+        Does nothing if the handler isn't registered for that event.
 
         Args:
-            func: Coroutine callback to remove.
-            name: Event handler name used during registration.
+            func: The handler to remove.
+            name: The event it was registered for, with the `on_` prefix.
+                Defaults to the function's name.
         """
         handlers = self._event_handlers.get(name or func.__name__)
         if handlers and func in handlers:
             handlers.remove(func)
 
     def listen(self, name: str | None = None) -> Callable[[EventHandler], EventHandler]:
-        """Return a decorator that registers an event callback.
+        """Return a decorator that registers a function as an extra event handler.
+
+        Unlike `event`, the function can have any name and several listeners can
+        share an event:
+
+        ```python
+        @client.listen("on_message")
+        async def log_message(message):
+            ...
+        ```
 
         Args:
-            name: Event handler name, or the callback name when omitted.
+            name: The event to listen to, with the `on_` prefix. Defaults to the
+                function's name.
 
         Returns:
-            A decorator that registers the callback.
+            A decorator that registers the function and returns it unchanged.
         """
 
         def decorator(func: EventHandler) -> EventHandler:
@@ -413,14 +565,17 @@ class Client:
         return decorator
 
     def dispatch(self, event_name: str, *args: Any, **kwargs: Any) -> None:
-        """Schedule registered handlers for a manually dispatched event.
+        """Fire an event by hand, such as a custom event of your own.
 
-        Pending ``wait_for`` calls for the event are resolved too.
+        Every handler registered for `event_name` is scheduled as a task, and
+        pending `wait_for()` calls for it are resolved when no keyword
+        arguments are passed.
 
         Args:
-            event_name: Registered handler name, such as ``on_command``.
-            *args: Positional callback arguments.
-            **kwargs: Keyword callback arguments.
+            event_name: The event to fire, with the `on_` prefix, such as
+                `"on_my_event"`.
+            *args: Positional arguments passed to each handler.
+            **kwargs: Keyword arguments passed to each handler.
         """
         log.debug("Dispatching event %s", event_name)
         if not kwargs:
@@ -431,10 +586,10 @@ class Client:
             )
 
     def loop_create_task(self, coro: Awaitable[Any]) -> None:
-        """Schedule an awaitable on the running event loop.
+        """Schedule an awaitable to run in the background on the event loop.
 
         Args:
-            coro: Awaitable to schedule.
+            coro: The coroutine or awaitable to run. Its result is discarded.
         """
         asyncio.ensure_future(coro)
 
@@ -460,9 +615,9 @@ class Client:
         Override this method in a subclass to replace the default.
 
         Args:
-            event_method: Name of the handler's event, such as ``on_message``.
-            *args: Positional arguments the failing handler received.
-            **kwargs: Keyword arguments the failing handler received.
+            event_method: The event whose handler failed, such as `on_message`.
+            *args: The positional arguments the failing handler received.
+            **kwargs: The keyword arguments the failing handler received.
         """
         handlers = tuple(self._event_handlers.get("on_error", ()))
         if not handlers or event_method == "on_error":
@@ -501,13 +656,21 @@ class Client:
         if event_name in ("VOICE_SERVER_UPDATE", "VOICE_STATE_ACK"):
             await self._dispatch_voice_control(event_name, data)
             return
-        events = self._state._parse_dispatch(event_name, data)
-        if event_name == "READY":
-            self._ready.set()
+        events = self._session_events(
+            event_name, self._state._parse_dispatch(event_name, data)
+        )
         for name, args in events:
             await self._fire(name, *args)
             if name == "on_message":
                 self._on_gateway_message(args[0])
+
+    def _session_events(
+        self, event_name: str, events: list[tuple[str, tuple[Any, ...]]]
+    ) -> list[tuple[str, tuple[Any, ...]]]:
+        """Track readiness and adjust session events before they fire."""
+        if event_name == "READY":
+            self._ready.set()
+        return events
 
     def _on_gateway_message(self, message: Message) -> None:
         """Allow command clients to consume the already parsed message."""
@@ -598,13 +761,18 @@ class Client:
     # =========================================================================
 
     async def fetch_channel(self, channel_id: str) -> Channel:
-        """Fetch a channel from the API (not cache).
+        """Fetch a channel or thread from the API, skipping the cache.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The channel ID.
 
         Returns:
-            The requested channel.
+            The channel.
+
+        Raises:
+            Forbidden: You can't view the channel.
+            NotFound: The channel doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         data = await self._http.get_channel(channel_id)
@@ -613,14 +781,19 @@ class Client:
         return channel
 
     async def fetch_message(self, channel_id: str, message_id: str) -> Message:
-        """Fetch a message from the API by channel ID and message ID.
+        """Fetch one message from the API.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
-            message_id: Identity of the message used by this operation.
+            channel_id: The ID of the channel the message is in.
+            message_id: The message ID.
 
         Returns:
-            The requested message.
+            The message.
+
+        Raises:
+            Forbidden: You can't read the channel's message history.
+            NotFound: The channel or message doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         data = await self._http.get_message(channel_id, message_id)
@@ -668,51 +841,79 @@ class Client:
         sort_order: SearchSortOrder | None = None,
         include_nsfw: bool | None = None,
     ) -> SearchResponse:
-        """Search messages in one guild or channel using this bot client.
+        """Search indexed messages in one guild or channel.
 
-        Bots can only use Fluxer's `current` scope. A guild context takes
-        precedence if both context IDs are supplied.
+        Every filter is optional, but you must give `context_guild_id` or
+        `context_channel_id`. When both are given, Fluxer searches the guild.
+        A guild search only covers channels where you have `VIEW_CHANNEL` and
+        `READ_MESSAGE_HISTORY`. List filters marked "all" need every value to
+        match; the others match any value.
 
         Args:
-            context_channel_id: Identity of the context channel used by this operation.
-            context_guild_id: Identity of the context guild used by this operation.
-            channel_ids: IDs of the channel resources selected by this operation.
-            channel_id: Identity of the channel used by this operation.
-            hits_per_page: Maximum search hits requested in one result page.
-            page: Page number passed to the search operation.
-            cursor: Opaque search continuation values from the preceding result.
-            min_id: Lower message-ID bound for search results.
-            max_id: Upper message-ID bound for search results.
-            content: Text content sent in the message.
-            contents: Contents used by this operation.
-            exact_phrases: Exact phrases used by this operation.
-            exclude_channel_id: Identity of the exclude channel used by this operation.
-            author_id: Identity of the author used by this operation.
-            exclude_author_id: Identity of the exclude author used by this operation.
-            author_type: Author type used by this operation.
-            exclude_author_type: Author type values excluded from search results.
-            mentions: Mentions used by this operation.
-            exclude_mentions: Mentions values excluded from search results.
-            mention_everyone: Mention everyone used by this operation.
-            pinned: Pinned used by this operation.
-            has: Has used by this operation.
-            exclude_has: Has values excluded from search results.
-            embed_type: Embed type used by this operation.
-            exclude_embed_type: Embed type values excluded from search results.
-            embed_provider: Embed provider used by this operation.
-            exclude_embed_provider: Embed provider values excluded from search results.
-            link_hostname: Link hostname used by this operation.
-            exclude_link_hostname: Link hostname values excluded from search results.
-            attachment_filename: Attachment filename used by this operation.
-            exclude_attachment_filename: Attachment filename values excluded from search results.
-            attachment_extension: Attachment extension used by this operation.
-            exclude_attachment_extension: Attachment extension values excluded from search results.
-            sort_by: Sort by used by this operation.
-            sort_order: Sort order used by this operation.
-            include_nsfw: Whether the search may include mature content accessible to the caller.
+            context_channel_id: The channel to search.
+            context_guild_id: The guild to search.
+            channel_ids: Narrow a guild search to these channels (at most 500).
+                Ignored in a channel search.
+            channel_id: An alias of `channel_ids` that Fluxer also accepts.
+            hits_per_page: Messages per page, 1 to 25. Fluxer's default is 25.
+            page: The page number, 1 to 400. Fluxer's default is 1.
+            cursor: Not used for paging by Fluxer; leave it out.
+            min_id: Only match messages with an ID greater than this.
+            max_id: Only match messages with an ID less than this.
+            content: The text query (1 to 1,024 characters). A message must
+                contain every word of it.
+            contents: Alternative text queries (at most 100).
+            exact_phrases: Phrases that must all appear, words adjacent and in
+                order (at most 10).
+            exclude_channel_id: Channels to leave out (at most 500).
+            author_id: Only match messages by these users (any of them).
+            exclude_author_id: Leave out messages by these users.
+            author_type: Only match these author types: `"user"`, `"bot"` or
+                `"webhook"` (any of them).
+            exclude_author_type: Leave out these author types.
+            mentions: User IDs that must all be mentioned.
+            exclude_mentions: Leave out messages mentioning any of these users.
+            mention_everyone: Only match messages that do (`True`) or don't
+                (`False`) mention everyone.
+            pinned: Only match pinned (`True`) or unpinned (`False`) messages.
+            has: Content types that must all be present, such as `"image"`,
+                `"file"`, `"embed"`, `"link"`, `"sticker"` or `"snapshot"`.
+            exclude_has: Content types that must not be present.
+            embed_type: Embed types that must all be present: `"image"`,
+                `"video"` or `"article"`.
+            exclude_embed_type: Embed types to leave out.
+            embed_provider: Embed provider names that must all be present
+                (exact, case-sensitive).
+            exclude_embed_provider: Embed provider names to leave out.
+            link_hostname: Link hostnames that must all be present (exact,
+                case-sensitive).
+            exclude_link_hostname: Link hostnames to leave out.
+            attachment_filename: Attachment filenames that must all be present
+                (exact, case-sensitive).
+            exclude_attachment_filename: Attachment filenames to leave out.
+            attachment_extension: Attachment extensions that must all be
+                present, lowercase without the dot, such as `"png"`.
+            exclude_attachment_extension: Attachment extensions to leave out.
+            sort_by: `"timestamp"` (Fluxer's default) or `"relevance"`.
+            sort_order: `"desc"` for newest first (Fluxer's default) or `"asc"`.
+            include_nsfw: Whether age-restricted channels can give results.
+                Fluxer's default is `False`.
 
         Returns:
-            The result of this operation.
+            A `SearchResult` page of matches, or a `SearchIndexing` object when
+            a channel isn't indexed yet; retry the same search later in that case.
+
+        Raises:
+            ValueError: Neither `context_channel_id` nor `context_guild_id` was
+                given.
+            Forbidden: You can't read a channel in `channel_ids`, the instance
+                has no search backend, or the channel is age-restricted.
+            HTTPException: The request failed, for example a channel in
+                `channel_ids` is from another guild.
+
+        Note:
+            Bots can only search one guild or channel at a time (Fluxer's
+            `current` scope).
         """
         if context_channel_id is None and context_guild_id is None:
             raise ValueError("A context_channel_id or context_guild_id is required")
@@ -761,61 +962,130 @@ class Client:
     async def delete_message(
         self, channel_id: int | str, message_id: int | str
     ) -> None:
-        """Delete a message by channel ID and message ID without fetching it first.
+        """Delete a message by ID without fetching it first.
 
-        Args:
-            channel_id: The channel ID where the message is located.
-            message_id: The message ID to delete.
+        Deleting someone else's message needs `MANAGE_MESSAGES` in the channel.
 
         Example:
+            ```python
             await client.delete_message(channel_id=123456, message_id=789012)
+            ```
 
-        Returns:
-            None.
+        Args:
+            channel_id: The ID of the channel the message is in.
+            message_id: The ID of the message to delete.
+
+        Raises:
+            Forbidden: You can't delete this message.
+            NotFound: The channel or message doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         await self._http.delete_message(channel_id, message_id)
 
     async def fetch_guild(self, guild_id: str) -> Guild:
-        """Fetch a guild from the API.
+        """Fetch a guild from the API, skipping the cache.
+
+        The returned guild is a snapshot from the REST API; it doesn't carry
+        channels, members or other Gateway-only data.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild.
+            The guild.
+
+        Raises:
+            Forbidden: You aren't in the guild.
+            NotFound: The guild doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         data = await self._http.get_guild(guild_id)
         return _snapshot(Guild.from_data, data, self._http)
 
     async def fetch_user(self, user_id: str) -> User:
-        """Fetch a user from the API.
+        """Fetch a user from the API, skipping the cache.
 
         Args:
-            user_id: Identity of the user used by this operation.
+            user_id: The user ID.
 
         Returns:
-            The requested user.
+            The user.
+
+        Raises:
+            NotFound: The user doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         data = await self._http.get_user(user_id)
         return _snapshot(User.from_data, data, self._http)
+
+    async def fetch_invite(self, url: str) -> Invite:
+        """Fetch an invite by its code or its link, without using it up.
+
+        Args:
+            url: An invite code such as `"aBc123"`, or an invite link ending in
+                the code, such as `"https://fluxer.gg/aBc123"`.
+
+        Returns:
+            The invite.
+
+        Raises:
+            NotFound: The invite doesn't exist, or its guild or channel is gone.
+            HTTPException: The request failed.
+        """
+        assert self._http is not None
+        code = _invite_code(url)
+        data = await self._http.get_invite(code)
+        return Invite.from_data(data, self._http)
+
+    async def refresh_attachment_urls(self, *urls: str) -> dict[str, str]:
+        """Sign expiring attachment URLs again.
+
+        Fluxer signs attachment URLs for about a day. This asks for fresh
+        signatures, sending up to 50 URLs per request. A URL that isn't an
+        attachment URL of this instance comes back unchanged.
+
+        Args:
+            *urls: The attachment URLs to refresh. Duplicates are sent once.
+
+        Returns:
+            A mapping of each given URL to its refreshed URL.
+
+        Raises:
+            HTTPException: The request failed.
+        """
+        assert self._http is not None
+        unique = list(dict.fromkeys(urls))
+        refreshed: dict[str, str] = {}
+        for start in range(0, len(unique), 50):
+            batch = unique[start : start + 50]
+            data = await self._http.refresh_attachment_urls(batch)
+            for original, item in zip(batch, data.get("refreshed_urls", [])):
+                refreshed[original] = item.get("refreshed") or original
+        return refreshed
 
     async def fetch_user_profile(
         self, user_id: str, *, guild_id: str | None = None
     ) -> UserProfile:
         """Fetch a user's full profile from the API.
 
-        This returns additional profile information like bio, pronouns, banner, etc.
-        that is not included in the basic user object.
+        The profile has fields the basic user object lacks, such as the bio,
+        pronouns and banner.
 
         Args:
-            user_id: The user ID to fetch
-            guild_id: Optional guild ID for guild-specific profile data
+            user_id: The ID of the user whose profile to fetch.
+            guild_id: A guild to include the user's guild profile (nickname,
+                guild avatar and so on) from. Defaults to `None`.
 
         Returns:
-            UserProfile containing the user and their profile information
+            The user and their profile.
+
+        Raises:
+            Forbidden: You aren't allowed to see this profile.
+            NotFound: The user doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         data = await self._http.get_user_profile(user_id, guild_id=guild_id)
@@ -824,39 +1094,61 @@ class Client:
         )
 
     async def fetch_webhook(self, webhook_id: str) -> Webhook:
-        """Fetch a webhook from the API.
+        """Fetch a webhook by ID.
+
+        Needs `MANAGE_WEBHOOKS` in the webhook's channel.
 
         Args:
-            webhook_id: Identity of the webhook used by this operation.
+            webhook_id: The webhook ID.
 
         Returns:
-            The requested webhook.
+            The webhook.
+
+        Raises:
+            Forbidden: You don't have `MANAGE_WEBHOOKS`.
+            NotFound: The webhook doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         data = await self._http.get_webhook(webhook_id)
         return Webhook.from_data(data, self._http)
 
     async def fetch_channel_webhooks(self, channel_id: str) -> list[Webhook]:
-        """Fetch all webhooks for a channel.
+        """Fetch every webhook in a channel.
+
+        Needs `MANAGE_WEBHOOKS` in the channel.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The channel ID.
 
         Returns:
-            The requested channel webhooks.
+            The channel's webhooks.
+
+        Raises:
+            Forbidden: You don't have `MANAGE_WEBHOOKS`.
+            NotFound: The channel doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         data = await self._http.get_channel_webhooks(channel_id)
         return [Webhook.from_data(w, self._http) for w in data]
 
     async def fetch_guild_webhooks(self, guild_id: str) -> list[Webhook]:
-        """Fetch all webhooks for a guild.
+        """Fetch every webhook in a guild.
+
+        Only webhooks in channels where you have `VIEW_CHANNEL` and
+        `MANAGE_WEBHOOKS` are returned.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild webhooks.
+            The guild's webhooks.
+
+        Raises:
+            Forbidden: You don't have `MANAGE_WEBHOOKS`.
+            NotFound: The guild doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         data = await self._http.get_guild_webhooks(guild_id)
@@ -867,13 +1159,21 @@ class Client:
     ) -> Webhook:
         """Create a webhook in a channel.
 
+        Needs `MANAGE_WEBHOOKS` in the channel.
+
         Args:
-            channel_id: Identity of the channel used by this operation.
-            name: Name to assign or resolve in this operation.
-            avatar: Replacement avatar; on an edit, omission preserves it and None clears it.
+            channel_id: The ID of the channel to create the webhook in.
+            name: The webhook's name (1 to 80 characters).
+            avatar: The avatar image as a base64 string or data URI, or `None`
+                for no avatar. Defaults to `None`.
 
         Returns:
-            The result of this operation.
+            The new webhook, including its token.
+
+        Raises:
+            Forbidden: You don't have `MANAGE_WEBHOOKS`.
+            NotFound: The channel doesn't exist.
+            HTTPException: The request failed, for example an invalid name.
         """
         assert self._http is not None
         data = await self._http.create_webhook(channel_id, name=name, avatar=avatar)
@@ -891,18 +1191,24 @@ class Client:
         self_mute: bool = False,
         self_deaf: bool = False,
     ) -> VoiceClient:
-        """Join a voice channel and return a connected VoiceClient.
-
-        Requires pip install fluxer.py[voice].
+        """Join a voice channel and wait until the voice connection is ready.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            channel_id: Identity of the channel used by this operation.
-            self_mute: Whether this voice connection starts with the local microphone muted.
-            self_deaf: Whether this voice connection starts locally deafened.
+            guild_id: The ID of the guild the channel is in.
+            channel_id: The ID of the voice channel to join.
+            self_mute: Whether to join self-muted. Defaults to `False`.
+            self_deaf: Whether to join self-deafened. Defaults to `False`.
 
         Returns:
-            The result of this operation.
+            The connected voice client.
+
+        Raises:
+            ImportError: The `voice` extra isn't installed.
+            RuntimeError: The client hasn't connected yet, a voice connection
+                for this guild is already pending or active, or Fluxer
+                rejected the placement.
+            GatewayNotConnected: The Gateway session that serves this guild
+                isn't connected.
 
         Note:
             Requires the `voice` extra: `pip install fluxer.py[voice]`.
@@ -913,6 +1219,7 @@ class Client:
 
         if self._gateway is None:
             raise RuntimeError("Cannot join voice before connecting")
+        gateway = self._gateway_for(guild_id)
 
         if guild_id in self._pending_voice or (
             guild_id in self._active_voice and self._active_voice[guild_id].is_connected
@@ -920,12 +1227,12 @@ class Client:
             raise RuntimeError(
                 "A voice connection is already pending or active for this guild"
             )
-        vc = VoiceClient(guild_id, channel_id, self._gateway)
+        vc = VoiceClient(guild_id, channel_id, gateway)
         mutation_id = uuid.uuid4().hex
         self._pending_voice[guild_id] = vc
         self._voice_mutations[mutation_id] = vc
         try:
-            await self._gateway.update_voice_state(
+            await gateway.update_voice_state(
                 guild_id=str(guild_id),
                 channel_id=str(channel_id),
                 self_mute=self_mute,
@@ -944,14 +1251,15 @@ class Client:
             self._voice_mutations.pop(mutation_id, None)
 
     def get_voice_state(self, guild_id: int, user_id: int) -> VoiceState | None:
-        """Return the cached voice state for a user in a guild, or None.
+        """Return a user's cached voice state in a guild.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            user_id: Identity of the user used by this operation.
+            guild_id: The guild ID.
+            user_id: The user ID.
 
         Returns:
-            The requested voice state, or None when no matching value is available.
+            The voice state, or `None` if the user isn't in a voice channel
+            there. A user with several voice connections gets one of them.
         """
         return next(
             iter(
@@ -961,35 +1269,37 @@ class Client:
         )
 
     def get_guild_voice_states(self, guild_id: int) -> list[VoiceState]:
-        """Return all cached voice states for a guild.
+        """Return every cached voice state in a guild.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
+            guild_id: The guild ID.
 
         Returns:
-            The requested guild voice states.
+            One voice state per voice connection in the guild.
         """
         return list(self._voice_states.get(int(guild_id), {}).values())
 
     def get_channel_voice_states(self, channel_id: int | str) -> list[VoiceState]:
-        """Return all cached voice states for a voice channel.
+        """Return every cached voice state in a voice channel.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The voice channel ID.
 
         Returns:
-            The requested channel voice states.
+            One voice state per voice connection in the channel.
         """
         return list(self._state._voice_channels.get(int(channel_id), {}).values())
 
     def get_channel_voice_user_count(self, channel_id: int | str) -> int:
-        """Return the cached unique-user count for a voice channel.
+        """Return how many different users are in a voice channel, from the cache.
+
+        A user connected more than once counts once.
 
         Args:
-            channel_id: Identity of the channel used by this operation.
+            channel_id: The voice channel ID.
 
         Returns:
-            The requested channel voice user count.
+            The number of users in the channel.
         """
         return len(
             {state.user_id for state in self.get_channel_voice_states(channel_id)}
@@ -1022,20 +1332,20 @@ class Client:
     async def add_reaction(
         self, channel_id: int | str, message_id: int | str, emoji: str
     ) -> None:
-        """Add a reaction to a message by channel_id and message_id.
+        """Add a reaction to a message by ID.
+
+        In a guild, adding an emoji nobody has reacted with yet needs
+        `ADD_REACTIONS`, and a custom emoji also needs `USE_EXTERNAL_EMOJIS`.
 
         Args:
-            channel_id: The channel ID
-            message_id: The message ID
-            emoji: The emoji to react with (unicode string or custom emoji format)
+            channel_id: The ID of the channel the message is in.
+            message_id: The message ID.
+            emoji: A Unicode emoji, or a custom emoji as `name:id`.
 
         Raises:
-            Forbidden: You don't have permission to add reactions
-            NotFound: The message doesn't exist
-            HTTPException: Adding the reaction failed
-
-        Returns:
-            None.
+            Forbidden: You don't have permission to add reactions.
+            NotFound: The message or emoji doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         await self._http.add_reaction(channel_id, message_id, emoji)
@@ -1047,21 +1357,21 @@ class Client:
         emoji: str,
         user_id: int | str = "@me",
     ) -> None:
-        """Remove a reaction from a message by channel_id and message_id.
+        """Remove one user's reaction from a message by ID.
+
+        Removing another user's reaction needs `MANAGE_MESSAGES`.
 
         Args:
-            channel_id: The channel ID
-            message_id: The message ID
-            emoji: The emoji to remove (unicode string or custom emoji format)
-            user_id: The user ID to remove the reaction from (default: @me)
+            channel_id: The ID of the channel the message is in.
+            message_id: The message ID.
+            emoji: A Unicode emoji, or a custom emoji as `name:id`.
+            user_id: The ID of the user whose reaction to remove. Defaults to
+                `"@me"`, your own reaction.
 
         Raises:
-            Forbidden: You don't have permission to remove this reaction
-            NotFound: The message or reaction doesn't exist
-            HTTPException: Removing the reaction failed
-
-        Returns:
-            None.
+            Forbidden: You can't remove this reaction.
+            NotFound: The message or reaction doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         await self._http.delete_reaction(channel_id, message_id, emoji, user_id)
@@ -1069,19 +1379,18 @@ class Client:
     async def clear_reactions(
         self, channel_id: int | str, message_id: int | str
     ) -> None:
-        """Remove all reactions from a message.
+        """Remove every reaction from a message.
+
+        Needs `MANAGE_MESSAGES`.
 
         Args:
-            channel_id: The channel ID
-            message_id: The message ID
+            channel_id: The ID of the channel the message is in.
+            message_id: The message ID.
 
         Raises:
-            Forbidden: You don't have permission to clear reactions
-            NotFound: The message doesn't exist
-            HTTPException: Clearing reactions failed
-
-        Returns:
-            None.
+            Forbidden: You don't have `MANAGE_MESSAGES`.
+            NotFound: The message doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         await self._http.delete_all_reactions(channel_id, message_id)
@@ -1089,28 +1398,31 @@ class Client:
     async def clear_reaction(
         self, channel_id: int | str, message_id: int | str, emoji: str
     ) -> None:
-        """Remove all reactions of a specific emoji from a message.
+        """Remove every reaction with one emoji from a message.
+
+        Needs `MANAGE_MESSAGES`.
 
         Args:
-            channel_id: The channel ID
-            message_id: The message ID
-            emoji: The emoji to clear (unicode string or custom emoji format)
+            channel_id: The ID of the channel the message is in.
+            message_id: The message ID.
+            emoji: A Unicode emoji, or a custom emoji as `name:id`.
 
         Raises:
-            Forbidden: You don't have permission to clear reactions
-            NotFound: The message doesn't exist
-            HTTPException: Clearing reactions failed
-
-        Returns:
-            None.
+            Forbidden: You don't have `MANAGE_MESSAGES`.
+            NotFound: The message or emoji doesn't exist.
+            HTTPException: The request failed.
         """
         assert self._http is not None
         await self._http.delete_all_reactions_for_emoji(channel_id, message_id, emoji)
 
-    def _require_gateway(self) -> Gateway:
+    def _gateway_for(self, guild_id: int | str | None = None) -> Gateway:
+        """Return the connected Gateway that serves a guild, or the account."""
         if self._gateway is None or not self._gateway.is_connected:
             raise GatewayNotConnected("Gateway is not connected")
         return self._gateway
+
+    def _require_gateway(self) -> Gateway:
+        return self._gateway_for()
 
     async def change_presence(
         self,
@@ -1120,16 +1432,31 @@ class Client:
         afk: bool = False,
         since: float | None = None,
     ) -> None:
-        """Update this client's gateway presence.
+        """Change the client's status and custom status.
+
+        Example:
+            ```python
+            await client.change_presence(status="idle", activity="Reading docs")
+            ```
 
         Args:
-            status: Presence status accepted by the Fluxer Gateway.
-            activity: Custom status text, CustomActivity, or a custom-status mapping; None clears it.
-            afk: Whether this session is away from the keyboard.
-            since: Deprecated compatibility timestamp ignored by Fluxer presence updates.
+            status: `"online"` (the default), `"idle"`, `"dnd"`, `"invisible"`
+                or `"offline"` (stored as invisible).
+            activity: The custom status: a string, a `CustomActivity`, or a
+                mapping with `text`, `expires_at`, `emoji_id` and/or
+                `emoji_name`. `None` clears it; omitting it keeps the current one.
+            afk: Whether the session is marked as away. Defaults to `False`.
+            since: Deprecated and ignored by Fluxer; passing it warns.
 
-        Returns:
-            None.
+        Raises:
+            ValueError: `status` isn't one of the values above, or `activity`
+                is a type Fluxer can't publish (only custom status text is
+                supported).
+            GatewayNotConnected: The Gateway isn't connected.
+
+        Note:
+            Fluxer has no rich activities ("Playing ...", "Listening to ...");
+            only a custom status can be shown.
         """
         await self._require_gateway().update_presence(
             status=status,
@@ -1148,20 +1475,33 @@ class Client:
         user_ids: list[int | str] | None = None,
         nonce: str | None = None,
     ) -> None:
-        """Request guild members through the Fluxer Gateway.
+        """Ask the Gateway for guild members.
+
+        This only sends the request. Members arrive later in
+        `on_guild_members_chunk` events (pages of up to 1,000) and are added to
+        the cache. A full member list (empty `query`, `limit=0`, no `user_ids`)
+        needs `MANAGE_ROLES`, `KICK_MEMBERS` and `BAN_MEMBERS` together, and a
+        bot can request it once per guild every 30 seconds; otherwise Fluxer
+        drops the request silently.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            query: Search text used to select matching members or commands.
-            limit: Maximum entries in the requested page; the route's documented bounds apply.
-            presences: Whether the member request asks for presence information.
-            user_ids: IDs of the user resources selected by this operation.
-            nonce: Caller-selected correlation value echoed by the operation when supported.
+            guild_id: The guild ID.
+            query: Match members whose nickname, global name or username
+                starts with this, case-insensitively. Empty matches everyone.
+            limit: The most members to return, 0 to 100. `0` with a `query`
+                returns 25; `0` with no query requests the full list.
+            presences: Whether to include members' presences. Defaults to
+                `False`.
+            user_ids: Specific user IDs to fetch (at most 100). When given,
+                `query` and `limit` are ignored.
+            nonce: A string of up to 32 bytes echoed in each chunk, to match
+                chunks to this request. A random one is used when omitted.
 
-        Returns:
-            None.
+        Raises:
+            GatewayNotConnected: The Gateway session that serves this guild
+                isn't connected.
         """
-        gateway = self._require_gateway()
+        gateway = self._gateway_for(guild_id)
         nonce = nonce if nonce is not None else uuid.uuid4().hex
         self._state._track_member_request(
             int(guild_id), nonce, not query and limit == 0 and not user_ids
@@ -1187,18 +1527,29 @@ class Client:
         channels: dict[str, Any] | None = None,
         channel_id: int | str | None = None,
     ) -> None:
-        """Request a lazy member-list range through the Fluxer Gateway.
+        """Subscribe to part of a channel's member list (Fluxer's Lazy Request).
+
+        Fluxer then sends Guild Member List Update events for those positions
+        in the channel's member sidebar. You need `VIEW_CHANNEL` and
+        `VIEW_CHANNEL_MEMBERS` in the channel. Subscribing a channel drops any
+        other member list subscription you had in the guild.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            ranges: Inclusive member-list windows, each containing at most 100 positions.
-            channels: Explicit per-channel ranges, or one channel from which to infer the range target.
-            channel_id: Concrete channel receiving ranges when no mapping is supplied.
+            guild_id: The guild ID.
+            ranges: Member list windows as `[start, end]` pairs, inclusive, with
+                `end - start` at most 99 and `end` at most 100,000. At most 10
+                per channel.
+            channels: A mapping of channel ID to its own list of ranges. Pass
+                this or `channel_id`, not both.
+            channel_id: The channel whose member list `ranges` applies to.
 
-        Returns:
-            None.
+        Raises:
+            ValueError: Both or neither of `channels` and `channel_id` were
+                given, or a range is out of bounds.
+            GatewayNotConnected: The Gateway session that serves this guild
+                isn't connected.
         """
-        await self._require_gateway().request_lazy_members(
+        await self._gateway_for(guild_id).request_lazy_members(
             guild_id=guild_id,
             ranges=ranges,
             channels=channels,
@@ -1210,39 +1561,59 @@ class Client:
         self._state._track_member_ranges(int(guild_id), selected, ranges)
 
     async def request_guild_counts(self, guild_ids: list[int | str]) -> None:
-        """Request member/guild statistics through the Fluxer Gateway.
+        """Ask the Gateway for the member and online counts of some guilds.
+
+        This only sends the request. When the answer arrives, the cached
+        guilds' `member_count` and `online_count` are updated and
+        `on_guild_counts_update` fires with the raw payload. Guilds the
+        session isn't connected to, or that take longer than 2 seconds to
+        answer, are left out.
 
         Args:
-            guild_ids: IDs of the guild resources selected by this operation.
+            guild_ids: The guild IDs (Fluxer uses at most 100).
 
-        Returns:
-            None.
+        Raises:
+            GatewayNotConnected: A Gateway session that serves one of the
+                guilds isn't connected.
         """
-        await self._require_gateway().request_guild_counts(guild_ids)
+        batches: dict[int, tuple[Gateway, list[int | str]]] = {}
+        for guild_id in guild_ids:
+            gateway = self._gateway_for(guild_id)
+            batches.setdefault(id(gateway), (gateway, []))[1].append(guild_id)
+        for gateway, ids in batches.values():
+            await gateway.request_guild_counts(ids)
 
     async def request_channel_member_counts(
         self, channel_ids: list[int | str], *, guild_id: int | str
     ) -> None:
-        """Request channel member metrics through the Fluxer Gateway.
+        """Ask the Gateway for the member and online counts of some channels.
+
+        This only sends the request; the answer arrives as an
+        `on_channel_member_counts_update` event with the raw payload. A channel
+        is only counted when you have `VIEW_CHANNEL` and `VIEW_CHANNEL_MEMBERS`
+        in it.
 
         Args:
-            channel_ids: IDs of the channel resources selected by this operation.
-            guild_id: Identity of the guild used by this operation.
+            channel_ids: The channel IDs. Duplicates are removed and only the
+                first 25 are sent.
+            guild_id: The ID of the guild the channels are in.
 
-        Returns:
-            None.
+        Raises:
+            GatewayNotConnected: The Gateway session that serves this guild
+                isn't connected.
         """
-        await self._require_gateway().request_channel_member_counts(
+        await self._gateway_for(guild_id).request_channel_member_counts(
             channel_ids, guild_id=guild_id
         )
 
     async def setup_hook(self) -> None:
-        """Called before connecting to the gateway.
+        """Run your async setup after login and before the Gateway connects.
 
-        Override this to perform setup tasks before the client starts receiving events.
-
-        Returns:
-            None.
+        Override it to load extensions, start background tasks or open
+        database connections. It runs once per `start()`, after the HTTP
+        session is ready (so API calls work) and before any event is received.
+        Don't wait for READY in here (for example with `wait_until_ready()`):
+        it would never arrive.
         """
 
     # =========================================================================
@@ -1250,15 +1621,18 @@ class Client:
     # =========================================================================
 
     async def start(self, token: str) -> None:
-        """Connect to Fluxer and start receiving events (async version).
+        """Log in, connect to the Gateway and process events until closed.
 
-        Use this if you're managing your own event loop.
+        The async counterpart of `run()`, for when you manage the event loop
+        yourself. It runs instance discovery, calls `setup_hook()`, then stays
+        connected (reconnecting as needed) and calls `close()` when it stops.
 
         Args:
-            token: Caller-supplied credential or webhook capability; keep this value secret.
+            token: The bot token. Keep it secret.
 
-        Returns:
-            None.
+        Raises:
+            HTTPException: Instance discovery or a request made while starting
+                failed.
         """
         self._closed = False
         self._ready.clear()
@@ -1275,28 +1649,63 @@ class Client:
         self._state.http = self._http
 
         self._http._state = self._state
-        self._gateway = Gateway(
-            http_client=self._http,
-            token=token,
-            intents=self.intents,
-            dispatch=self._dispatch,
-            on_disconnect=self._state._interrupt,
-            notify=self.dispatch,
-            debug_events=self._enable_debug_events,
-        )
+        self._token = token
+        self._prepare_gateway()
 
         try:
             await self._http._ensure_session()
             await self.setup_hook()
-            await self._gateway.connect()
+            await self._connect()
         finally:
             await self.close()
 
-    async def close(self) -> None:
-        """Disconnect from the gateway and clean up resources.
+    def _prepare_gateway(self) -> None:
+        """Create the Gateway session that ``start`` connects."""
+        self._gateway = self._make_gateway(
+            shard_id=self.shard_id,
+            shard_count=self.shard_count,
+            dispatch=self._dispatch,
+            on_disconnect=self._state._interrupt,
+            notify=self.dispatch,
+        )
 
-        Returns:
-            None.
+    def _make_gateway(
+        self,
+        *,
+        shard_id: int | None,
+        shard_count: int | None,
+        dispatch: Callable[[str, Any], Coroutine[Any, Any, None]],
+        on_disconnect: Callable[[], None],
+        notify: Callable[..., None],
+        gateway_url: str | None = None,
+    ) -> Gateway:
+        """Build one Gateway session for this client."""
+        assert self._http is not None and self._token is not None
+        return Gateway(
+            http_client=self._http,
+            token=self._token,
+            intents=self.intents,
+            dispatch=dispatch,
+            on_disconnect=on_disconnect,
+            notify=notify,
+            debug_events=self._enable_debug_events,
+            shard_id=shard_id,
+            shard_count=shard_count,
+            gateway_url=gateway_url,
+            ignored_events=self.ignored_events,
+        )
+
+    async def _connect(self) -> None:
+        """Run the Gateway session until it stops."""
+        assert self._gateway is not None
+        await self._gateway.connect()
+
+    async def close(self) -> None:
+        """Close the connection and clean up.
+
+        Cancels running event handlers and pending `wait_for()` calls,
+        disconnects voice, closes the Gateway and the HTTP session, and clears
+        the cache.
         """
         self._closed = True
         self._ready.clear()
@@ -1340,30 +1749,34 @@ class Client:
         root_logger: bool = False,
         use_rich: bool | None = None,
     ) -> None:
-        """Blocking call that connects to Fluxer and runs the bot.
+        """Run the client until it stops. This call blocks.
 
-        This is the simplest way to start your bot:
-            bot.run("your_token_here")
+        The simplest way to start a bot:
 
-        It sets up console logging, creates an event loop, calls start(), and
-        handles cleanup. Logging is set up as with ``fluxer.utils.setup_logging``
-        unless ``log_handler`` is None, or your code already configured logging
-        (for example with ``logging.basicConfig``) and passed no ``log_handler``.
+        ```python
+        client.run("your_token_here")
+        ```
+
+        It sets up console logging, creates an event loop with `asyncio.run()`,
+        calls `start()`, and closes the client on exit, including on Ctrl+C.
+        Logging is set up as with `fluxer.utils.setup_logging` unless
+        `log_handler` is `None`, or your code already configured logging (for
+        example with `logging.basicConfig`) and passed no `log_handler`.
+        Don't call it from inside a running event loop; use `start()` there.
 
         Args:
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            log_handler: Handler for the library's logs, None to leave logging
-                alone, or omitted for the default console handler.
-            log_formatter: Formatter for that handler; defaults to a coloured one.
-            log_level: Level for the library's logs, such as ``logging.DEBUG`` or
-                ``"DEBUG"``. Defaults to INFO.
+            token: The bot token. Keep it secret.
+            log_handler: The handler for the library's logs. `None` leaves
+                logging alone; omitted uses a console handler.
+            log_formatter: The formatter for that handler. Defaults to a
+                coloured one.
+            log_level: The level for the library's logs, such as
+                `logging.DEBUG` or `"DEBUG"`. Defaults to `INFO`.
             root_logger: Whether to configure the root logger too, so your own
-                loggers print through the same handler.
-            use_rich: True to require rich, False to never use it, None to use it
-                when installed and writing to a terminal.
-
-        Returns:
-            None.
+                loggers print through the same handler. Defaults to `False`.
+            use_rich: `True` to require rich, `False` to never use it, `None`
+                (the default) to use it when installed and writing to a
+                terminal.
         """
         if log_handler is not None:
             level = logging.INFO if isinstance(log_level, UnsetType) else log_level

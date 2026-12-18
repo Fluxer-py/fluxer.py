@@ -1,13 +1,17 @@
-"""Init helpers and public types for fluxer.py.
+"""A prefix-command framework for fluxer.py bots.
 
-This module documents the existing implementation and its supported public surface.
+It provides `Bot`, commands and groups, cogs, argument converters, checks, cooldowns
+and the help command. Familiar aliases such as `MemberConverter` are re-exported here.
 """
+
+from typing import TYPE_CHECKING
 
 from .bot import AutoShardedBot, Bot, when_mentioned, when_mentioned_or
 from .cog import Cog
 from .context import Context
 from .converter import (
     CategoryChannelConverter,
+    ForumChannelConverter,
     ColorConverter,
     ColourConverter,
     Converter,
@@ -57,6 +61,7 @@ from .errors import (
     BadArgument,
     BadBoolArgument,
     BadColourArgument,
+    BadInviteArgument,
     BadUnionArgument,
     BotMissingAnyRole,
     BotMissingPermissions,
@@ -93,6 +98,7 @@ from .errors import (
     NotOwner,
     NSFWChannelRequired,
     PrivateMessageOnly,
+    RangeError,
     RoleNotFound,
     TooManyArguments,
     UnexpectedQuoteError,
@@ -101,12 +107,19 @@ from .errors import (
 )
 from .help import DefaultHelpCommand, HelpCommand, MinimalHelpCommand, Paginator
 
+# Type checkers read `Range[int, 1, 10]` as `Annotated[int, 1, 10]`, an `int`.
+if TYPE_CHECKING:
+    from typing import Annotated as Range
+else:
+    from .converter import Range
+
 __all__ = (
     "ArgumentParsingError",
     "AutoShardedBot",
     "BadArgument",
     "BadBoolArgument",
     "BadColourArgument",
+    "BadInviteArgument",
     "BadUnionArgument",
     "Bot",
     "BotMissingAnyRole",
@@ -114,6 +127,7 @@ __all__ = (
     "BotMissingRole",
     "BucketType",
     "CategoryChannelConverter",
+    "ForumChannelConverter",
     "ChannelNotFound",
     "CheckAnyFailure",
     "CheckFailure",
@@ -168,6 +182,8 @@ __all__ = (
     "Paginator",
     "PartialEmojiConverter",
     "PrivateMessageOnly",
+    "Range",
+    "RangeError",
     "RoleConverter",
     "RoleNotFound",
     "TextChannelConverter",

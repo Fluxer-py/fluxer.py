@@ -1,6 +1,7 @@
-"""User helpers and public types for fluxer.py.
+"""Re-exports `User` and the user profile model.
 
-This module documents the existing implementation and its supported public surface.
+`ClientUser` and `BaseUser` are aliases of `User`, and `Profile` is an alias of
+`UserProfile`: equivalent names, kept so ported code still imports.
 """
 
 from __future__ import annotations

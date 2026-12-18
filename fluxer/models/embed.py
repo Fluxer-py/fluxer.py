@@ -1,7 +1,4 @@
-"""Embed helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `Embed` builder and its parts (author, footer, fields, media, provider)."""
 
 from __future__ import annotations
 
@@ -31,16 +28,18 @@ def _dump(value: Any) -> dict[str, Any]:
 
 @dataclass(slots=True)
 class EmbedAuthor:
-    """Author block of an embed.
+    """The author block shown at the top of an embed.
 
-    An embed without an author has an empty EmbedAuthor: it is falsy and every
-    attribute is None, so ``embed.author.name`` never raises.
+    An embed without an author has an empty `EmbedAuthor`: it is falsy and every
+    attribute is `None`, so ``embed.author.name`` never raises. Set one with
+    `Embed.set_author()`.
 
     Attributes:
-        name: Author name.
-        url: Link opened from the author name.
-        icon_url: Author icon URL.
-        proxy_icon_url: Media-proxy URL of the author icon, set on received embeds.
+        name: The author name (1-256 characters when sending).
+        url: The link opened when the author name is clicked, or `None`.
+        icon_url: The URL of the small icon next to the author name, or `None`.
+        proxy_icon_url: The icon URL through the Media Proxy. Only set on
+            received embeds; Fluxer ignores it when sending.
     """
 
     name: str | None = None
@@ -49,19 +48,17 @@ class EmbedAuthor:
     proxy_icon_url: str | None = None
 
     def __bool__(self) -> bool:
-        """Return whether any field is set; an unset part is falsy.
-
-        Returns:
-            Whether the part carries any data.
-        """
+        """Return whether any field is set; an empty author is falsy."""
         return any(getattr(self, f.name) is not None for f in fields(self))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EmbedAuthor:
-        """Build an EmbedAuthor from its decoded payload.
+        """Build an author from an embed author payload.
+
+        Unknown keys are ignored.
 
         Args:
-            data: Embed author object.
+            data: The embed author payload.
 
         Returns:
             The parsed author.
@@ -69,25 +66,26 @@ class EmbedAuthor:
         return _known(cls, data)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to an embed author object.
+        """Convert the author to an embed author payload.
 
         Returns:
-            The payload with unset fields omitted.
+            A dict with the fields that are set; `None` fields are left out.
         """
         return _dump(self)
 
 
 @dataclass(slots=True)
 class EmbedFooter:
-    """Footer block of an embed.
+    """The footer block shown at the bottom of an embed.
 
-    An embed without a footer has an empty, falsy EmbedFooter whose attributes
-    are all None.
+    An embed without a footer has an empty, falsy `EmbedFooter` whose attributes
+    are all `None`. Set one with `Embed.set_footer()`.
 
     Attributes:
-        text: Footer text.
-        icon_url: Footer icon URL.
-        proxy_icon_url: Media-proxy URL of the footer icon, set on received embeds.
+        text: The footer text (1-2,048 characters when sending).
+        icon_url: The URL of the small icon next to the footer text, or `None`.
+        proxy_icon_url: The icon URL through the Media Proxy. Only set on
+            received embeds; Fluxer ignores it when sending.
     """
 
     text: str | None = None
@@ -95,19 +93,17 @@ class EmbedFooter:
     proxy_icon_url: str | None = None
 
     def __bool__(self) -> bool:
-        """Return whether any field is set; an unset part is falsy.
-
-        Returns:
-            Whether the part carries any data.
-        """
+        """Return whether any field is set; an empty footer is falsy."""
         return any(getattr(self, f.name) is not None for f in fields(self))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EmbedFooter:
-        """Build an EmbedFooter from its decoded payload.
+        """Build a footer from an embed footer payload.
+
+        Unknown keys are ignored.
 
         Args:
-            data: Embed footer object.
+            data: The embed footer payload.
 
         Returns:
             The parsed footer.
@@ -115,22 +111,24 @@ class EmbedFooter:
         return _known(cls, data)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to an embed footer object.
+        """Convert the footer to an embed footer payload.
 
         Returns:
-            The payload with unset fields omitted.
+            A dict with the fields that are set; `None` fields are left out.
         """
         return _dump(self)
 
 
 @dataclass(slots=True)
 class EmbedField:
-    """A named field of an embed.
+    """A name/value field in an embed.
+
+    Add fields with `Embed.add_field()`; read them from `Embed.fields`.
 
     Attributes:
-        name: Field name.
-        value: Field value.
-        inline: Whether the field is displayed inline.
+        name: The field's name (1-256 characters when sending).
+        value: The field's value (at most 1,024 characters when sending).
+        inline: Whether the field shows side by side with other inline fields.
     """
 
     name: str
@@ -139,10 +137,13 @@ class EmbedField:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EmbedField:
-        """Build an EmbedField from its decoded payload.
+        """Build a field from an embed field payload.
+
+        A missing `name` or `value` becomes an empty string; unknown keys are
+        ignored.
 
         Args:
-            data: Embed field object.
+            data: The embed field payload.
 
         Returns:
             The parsed field.
@@ -150,43 +151,42 @@ class EmbedField:
         return _known(cls, {"name": "", "value": "", **data})
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to an embed field object.
+        """Convert the field to an embed field payload.
 
         Returns:
-            The field payload.
+            A dict with `name`, `value` and `inline`.
         """
         return _dump(self)
 
 
 @dataclass(slots=True)
 class EmbedProvider:
-    """Site that produced an unfurled embed.
+    """The site a link preview embed came from.
 
-    An embed without a provider has an empty, falsy EmbedProvider whose
-    attributes are all None.
+    Only link previews that Fluxer builds have a provider; you can't send one.
+    An embed without a provider has an empty, falsy `EmbedProvider` whose
+    attributes are all `None`.
 
     Attributes:
-        name: Provider name.
-        url: Provider URL.
+        name: The site's name, or `None`.
+        url: The site's URL, or `None`.
     """
 
     name: str | None = None
     url: str | None = None
 
     def __bool__(self) -> bool:
-        """Return whether any field is set; an unset part is falsy.
-
-        Returns:
-            Whether the part carries any data.
-        """
+        """Return whether any field is set; an empty provider is falsy."""
         return any(getattr(self, f.name) is not None for f in fields(self))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EmbedProvider:
-        """Build an EmbedProvider from its decoded payload.
+        """Build a provider from an embed provider payload.
+
+        Unknown keys are ignored.
 
         Args:
-            data: Embed provider object.
+            data: The embed provider payload.
 
         Returns:
             The parsed provider.
@@ -194,32 +194,38 @@ class EmbedProvider:
         return _known(cls, data)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to an embed provider object.
+        """Convert the provider to an embed provider payload.
 
         Returns:
-            The payload with unset fields omitted.
+            A dict with the fields that are set; `None` fields are left out.
         """
         return _dump(self)
 
 
 @dataclass(slots=True)
 class EmbedMedia:
-    """Image, thumbnail, video, or audio attached to an embed.
+    """An image, thumbnail, video or audio item in an embed.
 
-    Media an embed does not have is an empty, falsy EmbedMedia whose attributes
-    are all None.
+    Media an embed doesn't have is an empty, falsy `EmbedMedia` whose attributes
+    are all `None`. When sending, only `url` is used; everything else is filled
+    in by Fluxer on received embeds.
 
     Attributes:
-        url: Source URL.
-        proxy_url: Media-proxy URL, set on received embeds.
-        width: Width in pixels.
-        height: Height in pixels.
-        duration: Duration of video or audio media.
-        description: Alternative text.
-        content_type: MIME type of the media.
-        content_hash: Hash of the media content.
-        placeholder: Placeholder shown while the media loads.
-        flags: Media flags.
+        url: The media URL. When sending an image or thumbnail it can also be
+            ``attachment://<filename>`` for a file uploaded with the same
+            message.
+        proxy_url: The media URL through the Media Proxy, set on received
+            embeds.
+        width: The width in pixels, or `None`.
+        height: The height in pixels, or `None`.
+        duration: The video or audio length in seconds, or `None`.
+        description: The media's alt text, or `None`.
+        content_type: The media type, such as `image/png`, or `None`.
+        content_hash: A hash of the media content, or `None`.
+        placeholder: An encoded placeholder image shown while the media loads,
+            or `None`.
+        flags: The raw media flags (`CONTAINS_EXPLICIT_MEDIA` and `IS_ANIMATED`
+            from the attachment flags), or `None`.
     """
 
     url: str | None = None
@@ -234,19 +240,17 @@ class EmbedMedia:
     flags: int | None = None
 
     def __bool__(self) -> bool:
-        """Return whether any field is set; an unset part is falsy.
-
-        Returns:
-            Whether the part carries any data.
-        """
+        """Return whether any field is set; empty media is falsy."""
         return any(getattr(self, f.name) is not None for f in fields(self))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EmbedMedia:
-        """Build an EmbedMedia from its decoded payload.
+        """Build media from an embed media payload.
+
+        Unknown keys are ignored.
 
         Args:
-            data: Embed media object.
+            data: The embed media payload.
 
         Returns:
             The parsed media.
@@ -254,10 +258,10 @@ class EmbedMedia:
         return _known(cls, data)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to an embed media object.
+        """Convert the media to an embed media payload.
 
         Returns:
-            The payload with unset fields omitted.
+            A dict with the fields that are set; `None` fields are left out.
         """
         return _dump(self)
 
@@ -303,46 +307,63 @@ def _part(cls: Any, value: Any) -> Any:
 
 @dataclass
 class Embed:
-    """A rich embed: a builder for outgoing embeds and the parsed form of received ones.
+    """A rich embed: a builder for embeds you send and the parsed form of received ones.
 
-    Usage:
+    Build one, then pass it to `send(embed=...)`. The `set_*` and `add_field`
+    methods return the embed, so calls can be chained. Embeds on received
+    messages come from `Message.embeds`, including link previews Fluxer builds.
+
+    `timestamp` is a datetime: ``Embed(timestamp=fluxer.utils.utcnow())`` and
+    ``embed.timestamp = datetime.now(timezone.utc)`` both work, and a received
+    embed's ISO 8601 string is parsed into a datetime for you.
+
+    Nested parts are typed objects (``embed.author.name``,
+    ``embed.fields[0].value``). A part the embed doesn't have is an empty, falsy
+    object whose attributes are `None`, so ``embed.footer.text`` is `None`
+    instead of raising. Test presence with ``if embed.footer:``. Assigning
+    `None` or a dict to a part stores an empty part or the parsed part.
+
+    Example:
+        ```python
         embed = Embed(title="Hello", description="World", color=0x5865F2)
         embed.add_field(name="Field 1", value="Value 1")
         embed.set_footer(text="Footer text")
         await channel.send(embed=embed)
-
-    ``timestamp`` is a datetime: ``Embed(timestamp=fluxer.utils.utcnow())`` or
-    ``embed.timestamp = datetime.now(timezone.utc)`` both work, and a received
-    embed's ISO8601 string is parsed into a datetime for you.
-
-    Nested parts are typed objects (``embed.author.name``, ``embed.fields[0].value``).
-    A part the embed does not have is an empty, falsy object
-    whose attributes are None, so ``embed.footer.text`` is None instead of
-    raising. Test presence with ``if embed.footer:``. Assigning None or a dict
-    to a part stores an empty part or the parsed part.
+        ```
 
     Attributes:
-        title: Embed title.
-        description: Embed description.
-        url: Embed destination URL.
-        color: Embed colour.
-        timestamp: Embed timestamp as an aware datetime. Assign a datetime or an
-            ISO8601 string and it is normalised; naive datetimes are taken as
-            local time. It is sent to Fluxer as a UTC ISO8601 string.
-        footer: Embed footer.
-        image: Main image.
-        thumbnail: Thumbnail image.
-        author: Embed author.
-        fields: Embed fields.
-        type: Embed type.
-        provider: External provider.
-        video: Video media.
-        audio: Audio media.
-        nsfw: Whether the embed contains explicit media.
-        html: Sanitised oEmbed markup for a trusted specialised renderer.
-        html_width: Preferred pixel width of the sanitised oEmbed markup.
-        html_height: Preferred pixel height of the sanitised oEmbed markup.
-        children: At most one nested unfurler-generated embed, which itself has no `children` field.
+        title: The title (at most 256 characters when sending), or `None`.
+        description: The main text (1-4,096 characters when sending), or `None`.
+        url: The link the title opens, or `None`.
+        color: The colour of the embed's side bar as an integer such as
+            `0x5865F2`, or `None` for the default.
+        timestamp: The timestamp shown in the footer, as an aware datetime, or
+            `None`. Assign a datetime or an ISO 8601 string and it is
+            normalised; naive datetimes are taken as local time. It is sent to
+            Fluxer as a UTC ISO 8601 string.
+        footer: The footer. Empty and falsy when the embed has none.
+        image: The main image. Empty and falsy when the embed has none.
+        thumbnail: The thumbnail image. Empty and falsy when the embed has none.
+        author: The author block. Empty and falsy when the embed has none.
+        fields: The fields, in display order (at most 25 when sending).
+        type: The embed type, such as `"rich"` or `"link"`, or `None` on an
+            embed you built. Every embed you send is `"rich"`.
+        provider: The site a link preview came from. Received only.
+        video: The video of a link preview. Received only.
+        audio: The audio of a link preview. Received only.
+        nsfw: Whether the embed has explicit media, or `None` if not sent.
+        html: Sanitised oEmbed markup from a link preview, or `None`.
+            Received only.
+        html_width: The width of the oEmbed markup in pixels, or `None`.
+        html_height: The height of the oEmbed markup in pixels, or `None`.
+        children: At most one nested embed that Fluxer generated for a link
+            preview, or `None`. Received only.
+
+    Note:
+        Fields marked "received only" are stripped when the embed is sent, as
+        are the received-only parts of `author`, `footer`, `image` and
+        `thumbnail` (such as `proxy_url`). A message can carry up to 10 embeds by
+        default (`max_embeds_per_message`).
     """
 
     title: str | None = None
@@ -367,11 +388,12 @@ class Embed:
     children: list[Embed] | None = None
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Store nested parts as typed objects, including on later assignment.
+        """Set an attribute, converting nested parts and timestamps.
 
         Args:
-            name: Attribute name.
-            value: New value; None or a dict is converted for part attributes.
+            name: The attribute name.
+            value: The new value. For a part, `None` or a dict is converted to
+                the part type; `timestamp` is parsed into an aware datetime.
         """
         part = _PARTS.get(name)
         if part is not None:
@@ -385,38 +407,42 @@ class Embed:
         object.__setattr__(self, name, value)
 
     def set_footer(self, *, text: str, icon_url: str | None = None) -> Embed:
-        """Replace embed footer text and its optional icon.
+        """Set the footer, replacing any existing one.
 
         Args:
-            text: Text to format, parse, or display.
-            icon_url: Icon url used by this operation.
+            text: The footer text (1-2,048 characters).
+            icon_url: The URL of an icon shown next to the footer text.
 
         Returns:
-            This instance, allowing chained calls.
+            This embed, so calls can be chained.
         """
         self.footer = EmbedFooter(text=text, icon_url=icon_url or None)
         return self
 
     def set_image(self, *, url: str) -> Embed:
-        """Set the main image URL on this rich embed.
+        """Set the main image.
 
         Args:
-            url: Absolute destination or resource URL.
+            url: The image URL: `http(s)`, or ``attachment://<filename>`` for a
+                `png`, `jpg`, `jpeg`, `webp` or `gif` file sent with the same
+                message.
 
         Returns:
-            This instance, allowing chained calls.
+            This embed, so calls can be chained.
         """
         self.image = EmbedMedia(url=url)
         return self
 
     def set_thumbnail(self, *, url: str) -> Embed:
-        """Set the thumbnail URL on this rich embed.
+        """Set the thumbnail image.
 
         Args:
-            url: Absolute destination or resource URL.
+            url: The image URL: `http(s)`, or ``attachment://<filename>`` for a
+                `png`, `jpg`, `jpeg`, `webp` or `gif` file sent with the same
+                message.
 
         Returns:
-            This instance, allowing chained calls.
+            This embed, so calls can be chained.
         """
         self.thumbnail = EmbedMedia(url=url)
         return self
@@ -424,38 +450,43 @@ class Embed:
     def set_author(
         self, *, name: str, url: str | None = None, icon_url: str | None = None
     ) -> Embed:
-        """Replace embed author metadata.
+        """Set the author block, replacing any existing one.
 
         Args:
-            name: Name to assign or resolve in this operation.
-            url: Absolute destination or resource URL.
-            icon_url: Icon url used by this operation.
+            name: The author name (1-256 characters).
+            url: The link the author name opens.
+            icon_url: The URL of an icon shown next to the author name.
 
         Returns:
-            This instance, allowing chained calls.
+            This embed, so calls can be chained.
         """
         self.author = EmbedAuthor(name=name, url=url or None, icon_url=icon_url or None)
         return self
 
     def add_field(self, *, name: str, value: str, inline: bool = False) -> Embed:
-        """Append a named field to this embed in display order.
+        """Add a field to the end of the embed.
 
         Args:
-            name: Name to assign or resolve in this operation.
-            value: Value to convert, assign, or compare.
-            inline: Inline used by this operation.
+            name: The field name (1-256 characters).
+            value: The field value (at most 1,024 characters).
+            inline: Whether the field shows side by side with other inline
+                fields.
 
         Returns:
-            This instance, allowing chained calls.
+            This embed, so calls can be chained.
         """
         self.fields.append(EmbedField(name=name, value=value, inline=inline))
         return self
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to a dict suitable for the API.
+        """Convert the embed to its payload form.
+
+        This keeps every field, including received-only ones; sending an embed
+        strips those for you.
 
         Returns:
-            The serialized representation with supported fields preserved.
+            A dict with the fields that are set. `timestamp` becomes a UTC ISO
+            8601 string and empty parts are left out.
         """
         d: dict[str, Any] = {}
         for key in ("title", "description", "url", "color"):
@@ -493,13 +524,15 @@ class Embed:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Embed:
-        """Build a Embed from its decoded payload.
+        """Build an embed from an embed payload.
+
+        Nested parts and the timestamp are parsed; unknown keys are ignored.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The embed payload, such as one from a received message.
 
         Returns:
-            A parsed Embed instance.
+            The parsed embed.
         """
         return _known(cls, data)
 

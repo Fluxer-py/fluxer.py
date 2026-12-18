@@ -1,6 +1,8 @@
-"""Main Gateway framing, ordered dispatch processing, and supported client commands.
+"""The internal Gateway WebSocket connection.
 
-This module documents the existing implementation and its supported public surface.
+`Gateway` handles connecting, identifying, heartbeats, resuming and the client
+commands (presence, member requests, voice state). `GatewayPayload` is one frame.
+Use `Client` instead of these directly.
 """
 
 from __future__ import annotations
@@ -30,21 +32,14 @@ log = logging.getLogger(__name__)
 
 
 class GatewayPayload:
-    """Represents a Gateway payload (sent or received).
-
-    All gateway messages follow this structure:
-        op: opcode (int)
-        d:  event data (dict, int, or None)
-        s:  sequence number (only for op 0 DISPATCH)
-        t:  event name (only for op 0 DISPATCH)
-
-
+    """One Gateway frame, sent or received.
 
     Attributes:
-        op: opcode (int)
-        d:  event data (dict, int, or None)
-        s:  sequence number (only for op 0 DISPATCH)
-        t:  event name (only for op 0 DISPATCH)
+        op: The opcode.
+        d: The frame's data: an object, an integer, or `None`.
+        s: The sequence number. Only set on Dispatch (opcode 0) frames.
+        t: The event name, such as `"MESSAGE_CREATE"`. Only set on Dispatch
+            frames.
     """
 
     __slots__ = ("op", "d", "s", "t")
@@ -52,13 +47,13 @@ class GatewayPayload:
     def __init__(
         self, op: int, d: Any = None, s: int | None = None, t: str | None = None
     ) -> None:
-        """Initialize the gateway payload with the supplied configuration.
+        """Create a frame.
 
         Args:
-            op: Op used by this operation.
-            d: D used by this operation.
-            s: S used by this operation.
-            t: T used by this operation.
+            op: The opcode.
+            d: The frame's data.
+            s: The sequence number, for Dispatch frames.
+            t: The event name, for Dispatch frames.
         """
         self.op: int = op
         self.d: Any = d
@@ -73,7 +68,7 @@ class GatewayPayload:
             raw: JSON text received from the Gateway.
 
         Returns:
-            A parsed GatewayPayload instance.
+            The decoded frame.
         """
         data = json.loads(raw)
         return cls(op=data["op"], d=data.get("d"), s=data.get("s"), t=data.get("t"))
@@ -82,7 +77,7 @@ class GatewayPayload:
         """Encode the Gateway envelope as JSON text.
 
         Returns:
-            The serialized representation with supported fields preserved.
+            The frame as JSON, leaving out `s` and `t` when they are `None`.
         """
         payload: dict[str, Any] = {"op": self.op, "d": self.d}
         if self.s is not None:
@@ -92,11 +87,7 @@ class GatewayPayload:
         return json.dumps(payload)
 
     def __repr__(self) -> str:
-        """Return a diagnostic representation of this object.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return a representation showing the opcode name, event and sequence."""
         op_name = (
             GatewayOpcode(self.op).name
             if self.op in GatewayOpcode.__members__.values()
@@ -112,7 +103,9 @@ class Gateway:
     dispatch events, and reconnect on failure.
 
     Attributes:
-        is_connected: Return whether the underlying connection is currently established.
+        shard_id: The shard this session identifies as, or `None` when unsharded.
+        shard_count: The total number of shards, or `None` when unsharded.
+        close_code: The WebSocket close code of the last disconnect, or `None`.
     """
 
     def __init__(
@@ -125,17 +118,26 @@ class Gateway:
         on_disconnect: Callable[[], None] | None = None,
         notify: Callable[..., None] | None = None,
         debug_events: bool = False,
+        shard_id: int | None = None,
+        shard_count: int | None = None,
+        gateway_url: str | None = None,
+        ignored_events: tuple[str, ...] = (),
     ) -> None:
-        """Initialize the gateway with the supplied configuration.
+        """Set up a Gateway session without connecting.
 
         Args:
             http_client: Transport owning discovery and Gateway credentials.
-            token: Caller-supplied credential or webhook capability; keep this value secret.
-            intents: Deprecated compatibility mask; Fluxer does not use intents to filter events.
-            dispatch: Dispatch used by this operation.
+            token: The bot or user token. Keep it secret.
+            intents: Deprecated and unused; Fluxer has no intents.
+            dispatch: Coroutine called with each Dispatch event's name and data.
             on_disconnect: Internal callback invalidating non-replayable cache requests.
             notify: Schedules client events such as ``on_connect``; it must not block.
             debug_events: Whether to report raw socket traffic through ``notify``.
+            shard_id: This session's shard, sent in Identify with ``shard_count``.
+            shard_count: Total shards; None sends no ``shard`` pair.
+            gateway_url: Gateway URL to use instead of asking the API for one.
+            ignored_events: Validated Dispatch event names sent in Identify so
+                Fluxer drops them; empty sends no ``ignored_events`` key.
         """
         self._http = http_client
         self._token = token
@@ -144,6 +146,11 @@ class Gateway:
         self._on_disconnect = on_disconnect
         self._notify = notify
         self._debug_events = debug_events
+        self.shard_id: int | None = shard_id
+        self.shard_count: int | None = shard_count
+        self._fixed_url = gateway_url
+        self._ignored_events = ignored_events
+        self.close_code: int | None = None
 
         # Connection state
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -172,10 +179,9 @@ class Gateway:
 
     @property
     def is_connected(self) -> bool:
-        """Return whether the underlying connection is currently established.
+        """Whether the WebSocket is currently open.
 
-        Returns:
-            Whether the documented condition holds for the current state.
+        `False` before connecting, between reconnects and after `close()`.
         """
         return self._ws is not None and not self._ws.closed
 
@@ -183,9 +189,7 @@ class Gateway:
     def latency(self) -> float:
         """Seconds between the most recent heartbeat and its acknowledgement.
 
-        Returns:
-            The latest heartbeat round-trip time, or ``float("inf")`` before the
-            first acknowledgement on the current connection.
+        ``float("inf")`` before the first acknowledgement on this connection.
         """
         return self._latency
 
@@ -199,19 +203,22 @@ class Gateway:
         )
 
     async def connect(self) -> None:
-        """Establish the gateway connection and enter the event loop.
+        """Connect and run the session until `close()` is called.
 
-        Returns:
-            None.
+        Reconnects (resuming when possible) after a dropped connection.
         """
-        gateway_data = await self._http.get_gateway()
-        gateway_url = gateway_data["url"]
+        gateway_url = self._fixed_url
+        if gateway_url is None:
+            gateway_data = await self._http.get_gateway()
+            gateway_url = gateway_data["url"]
         ws_url = self._gateway_url(gateway_url)
 
         log.info("Connecting to gateway: %s", ws_url)
 
-        self._session = aiohttp.ClientSession()
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
         self._is_closed = False
+        self.close_code = None
 
         while not self._is_closed:
             try:
@@ -295,7 +302,7 @@ class Gateway:
                 log.error("WebSocket error: %s", self._ws.exception())
                 break
 
-        if self._ws.close_code:
+        if self._ws.close_code and not self._is_closed:
             await self._handle_close_code(self._ws.close_code)
 
     async def _handle_payload_task(self, payload: GatewayPayload) -> None:
@@ -386,9 +393,10 @@ class Gateway:
                 self._session_id = data["session_id"]
                 self._resume_gateway_url = data.get("resume_gateway_url")
                 log.info(
-                    "Connected to gateway as %s (session ID: %s)",
+                    "Connected to gateway as %s (session ID: %s%s)",
                     data["user"].get("username", "?"),
                     self._session_id,
+                    "" if self.shard_id is None else f", shard {self.shard_id}",
                 )
 
             case "RESUMED":
@@ -399,6 +407,7 @@ class Gateway:
     async def _handle_close_code(self, code: int) -> None:
         """Handle a WebSocket close code from the gateway."""
         log.info("Gateway closed with code %d", code)
+        self.close_code = code
 
         if code in (4007, 4009):
             self._session_id = None
@@ -410,6 +419,11 @@ class Gateway:
                 log.error(
                     "Fatal close code %d (%s), not reconnecting", code, close_code.name
                 )
+                if close_code is GatewayCloseCode.SHARDING_REQUIRED:
+                    log.error(
+                        "A bot session can hold at most 2,500 guilds; "
+                        "use AutoShardedClient or a larger shard_count"
+                    )
                 self._is_closed = True
         except ValueError:
             # Unknown close code, try to reconnect
@@ -457,21 +471,29 @@ class Gateway:
                     return
             await asyncio.sleep(delay)
 
+    def _identify_payload(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "token": self._token,
+            "properties": {
+                "os": sys.platform,
+                "browser": "fluxer.py",
+                "device": "fluxer.py",
+            },
+        }
+        if self.shard_count is not None:
+            data["shard"] = [self.shard_id or 0, self.shard_count]
+        if self._ignored_events:
+            data["ignored_events"] = list(self._ignored_events)
+        return data
+
     async def _send_identify(self) -> None:
         """Send the IDENTIFY payload to start a new session."""
-        payload = GatewayPayload(
-            op=GatewayOpcode.IDENTIFY,
-            d={
-                "token": self._token,
-                "properties": {
-                    "os": sys.platform,
-                    "browser": "fluxer.py",
-                    "device": "fluxer.py",
-                },
-            },
-        )
+        payload = GatewayPayload(op=GatewayOpcode.IDENTIFY, d=self._identify_payload())
         await self._send(payload)
-        log.info("Sent IDENTIFY")
+        if self.shard_count is None:
+            log.info("Sent IDENTIFY")
+        else:
+            log.info("Sent IDENTIFY for shard %s/%s", self.shard_id, self.shard_count)
 
     async def _send_resume(self) -> None:
         """Send the RESUME payload to continue an existing session."""
@@ -550,10 +572,9 @@ class Gateway:
     # =========================================================================
 
     async def close(self) -> None:
-        """Gracefully close the gateway connection.
+        """Close the connection with close code 1000.
 
-        Returns:
-            None.
+        Waits up to 5 seconds for queued voice state updates to be sent first.
         """
         self._is_closed = True
         if self.is_connected and self._voice_state_task is not None:
@@ -594,9 +615,6 @@ class Gateway:
 
         Raises:
             ValueError: The status or activity cannot be published by Fluxer.
-
-        Returns:
-            None.
         """
         if status not in {"online", "idle", "dnd", "invisible", "offline"}:
             raise ValueError("Unsupported Fluxer presence status")
@@ -642,15 +660,12 @@ class Gateway:
         """Request a bounded member query through the Gateway.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            query: Search text used to select matching members or commands.
-            limit: Maximum entries in the requested page; the route's documented bounds apply.
-            presences: Whether the member request asks for presence information.
-            user_ids: IDs of the user resources selected by this operation.
-            nonce: Caller-selected correlation value echoed by the operation when supported.
-
-        Returns:
-            None.
+            guild_id: The guild ID.
+            query: A name prefix to match; empty matches everyone.
+            limit: The most members to return, 0 to 100.
+            presences: Whether to include presences.
+            user_ids: Specific user IDs to fetch (at most 100).
+            nonce: A string of up to 32 bytes echoed in each chunk.
         """
         payload: dict[str, Any] = {
             "guild_id": str(guild_id),
@@ -677,13 +692,14 @@ class Gateway:
         """Set bounded channel member-list subscriptions for a guild.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            ranges: Inclusive member-list windows, each containing at most 100 positions.
-            channels: Explicit per-channel ranges, or one channel from which to infer the range target.
-            channel_id: Concrete channel receiving ranges when no mapping is supplied.
+            guild_id: The guild ID.
+            ranges: Inclusive `[start, end]` windows of at most 100 positions.
+            channels: A mapping of channel ID to its own ranges.
+            channel_id: The single channel `ranges` applies to.
 
-        Returns:
-            None.
+        Raises:
+            ValueError: Both or neither of `channels` and `channel_id` were
+                given, or a range is out of bounds.
         """
         if channel_id is not None:
             if channels is not None:
@@ -723,10 +739,7 @@ class Gateway:
         """Request live counts for the selected guilds.
 
         Args:
-            guild_ids: IDs of the guild resources selected by this operation.
-
-        Returns:
-            None.
+            guild_ids: The guild IDs.
         """
         await self._send(
             GatewayPayload(
@@ -741,11 +754,8 @@ class Gateway:
         """Request member counts for channels in one guild.
 
         Args:
-            channel_ids: IDs of the channel resources selected by this operation.
-            guild_id: Identity of the guild used by this operation.
-
-        Returns:
-            None.
+            channel_ids: The channel IDs; only the first 25 unique ones are sent.
+            guild_id: The ID of the guild the channels are in.
         """
         await self._send(
             GatewayPayload(
@@ -772,15 +782,12 @@ class Gateway:
         """Queue a voice placement or mutation with its connection identity.
 
         Args:
-            guild_id: Identity of the guild used by this operation.
-            channel_id: Identity of the channel used by this operation.
-            self_mute: Whether this voice connection starts with the local microphone muted.
-            self_deaf: Whether this voice connection starts locally deafened.
+            guild_id: The guild ID.
+            channel_id: The voice channel to join, or `None` to leave.
+            self_mute: Whether to be self-muted.
+            self_deaf: Whether to be self-deafened.
             connection_id: Connection identity issued by the voice grant, required when leaving.
             mutation_id: Correlation value identifying a voice placement acknowledgement.
-
-        Returns:
-            None.
         """
         if channel_id is None and connection_id is None:
             raise ValueError("Leaving voice requires the issued connection_id")

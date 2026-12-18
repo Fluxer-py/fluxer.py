@@ -1,7 +1,4 @@
-"""Invite helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Fluxer invites and the partial guild and channel objects embedded in them."""
 
 from __future__ import annotations
 
@@ -21,29 +18,27 @@ if TYPE_CHECKING:
 class PartialGuild(_GuildImages):
     """The public summary of a guild, as embedded in an invite.
 
+    You get this from `Invite.guild`. It also has the `icon`, `banner`,
+    `splash` and `embed_splash` assets and their `*_url` properties.
+
     Attributes:
-        id: Guild ID.
-        name: Guild name.
-        icon_hash: Icon image hash, or None.
-        banner_hash: Banner image hash, or None.
-        banner_width: Banner width in pixels, or None.
-        banner_height: Banner height in pixels, or None.
-        splash_hash: Invite splash image hash, or None.
-        splash_width: Splash width in pixels, or None.
-        splash_height: Splash height in pixels, or None.
-        splash_card_alignment: Alignment of the invite splash card.
-        embed_splash_hash: Embed splash image hash, or None.
-        embed_splash_width: Embed splash width in pixels, or None.
-        embed_splash_height: Embed splash height in pixels, or None.
-        features: Enabled guild features.
-        icon_url: URL of the guild icon, or None.
-        icon: The guild icon asset, or None.
-        banner: The guild banner asset, or None.
-        splash: The invite splash asset, or None.
-        embed_splash: The embedded invite splash asset, or None.
-        banner_url: URL of the guild banner, or None.
-        splash_url: URL of the invite splash, or None.
-        embed_splash_url: URL of the embedded invite splash, or None.
+        id: The ID of the guild.
+        name: The name of the guild, or an empty string when the payload omits
+            it.
+        icon_hash: The hash of the guild icon, or `None`.
+        banner_hash: The hash of the guild banner, or `None`.
+        banner_width: The banner width in pixels, or `None`.
+        banner_height: The banner height in pixels, or `None`.
+        splash_hash: The hash of the invite splash image, or `None`.
+        splash_width: The splash width in pixels, or `None`.
+        splash_height: The splash height in pixels, or `None`.
+        splash_card_alignment: Where the invite card sits on the splash, as
+            a raw splash card alignment integer.
+        embed_splash_hash: The hash of the splash shown in invite embeds, or
+            `None`.
+        embed_splash_width: The embed splash width in pixels, or `None`.
+        embed_splash_height: The embed splash height in pixels, or `None`.
+        features: The guild's enabled feature strings.
     """
 
     id: int
@@ -66,11 +61,11 @@ class PartialGuild(_GuildImages):
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> PartialGuild:
-        """Build a PartialGuild from its decoded payload.
+        """Build a partial guild from a Fluxer partial guild object.
 
         Args:
-            data: Partial guild object.
-            http: Transport used to build asset URLs.
+            data: The partial guild object.
+            http: HTTP client used to build asset URLs.
 
         Returns:
             The parsed guild summary.
@@ -96,7 +91,9 @@ class PartialGuild(_GuildImages):
 
 @dataclass(slots=True)
 class PartialInviteRecipient:
-    """A group DM recipient listed on an invite.
+    """A group DM recipient listed on a group DM invite.
+
+    You get these from `PartialInviteChannel.recipients`.
 
     Attributes:
         username: The recipient's username.
@@ -106,10 +103,10 @@ class PartialInviteRecipient:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> PartialInviteRecipient:
-        """Build a PartialInviteRecipient from its decoded payload.
+        """Build a recipient from a Fluxer partial invite recipient object.
 
         Args:
-            data: Partial invite recipient object.
+            data: The partial invite recipient object.
 
         Returns:
             The parsed recipient.
@@ -121,11 +118,14 @@ class PartialInviteRecipient:
 class PartialInviteChannel:
     """The channel an invite targets.
 
+    You get this from `Invite.channel`.
+
     Attributes:
-        id: Channel ID.
-        name: Channel name, or None (group DMs may have none).
-        type: Channel type.
-        recipients: Group DM recipients, when the invite targets a group DM.
+        id: The ID of the channel.
+        name: The name of the channel, or `None` (a group DM may have none).
+        type: The channel type as a raw integer.
+        recipients: The members of the group DM, on a group DM invite. Empty
+            for a guild invite.
     """
 
     id: int
@@ -135,10 +135,10 @@ class PartialInviteChannel:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> PartialInviteChannel:
-        """Build a PartialInviteChannel from its decoded payload.
+        """Build a channel summary from a Fluxer partial invite channel object.
 
         Args:
-            data: Partial invite channel object.
+            data: The partial invite channel object.
 
         Returns:
             The parsed channel summary.
@@ -156,27 +156,43 @@ class PartialInviteChannel:
 
 @dataclass(slots=True)
 class Invite:
-    """Invite data and behaviour.
+    """A Fluxer invite to a guild or a group DM.
+
+    You get these from the invite fetch, create and list methods and the invite
+    events. `str(invite)` gives its URL. The creation and usage fields (`created_at`,
+    `uses`, `max_uses`, `max_age`) are only set on invites from create and list
+    routes, which return invite metadata.
 
     Attributes:
-        code: The unique code that identifies the invite.
-        guild_id: Guild identity retained from the payload or operation context.
-        channel_id: Channel identity retained from the payload or operation context.
-        inviter_id: Identity of the inviter used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        type: Invite type.
-        member_count: The member count of the guild, or the exact recipient count of the group direct message.
-        presence_count: The online member count of the guild.
-        expires_at: The time at which the invite stops resolving, or null when it never expires.
-        temporary: Whether admission through this invite grants temporary membership.
-        created_at: The time at which the invite record was created.
-        uses: The number of admissions completed through the invite.
-        max_uses: The maximum admissions the invite permits, where `0` is unlimited.
-        max_age: The stored lifetime in seconds, where `0` never expires.
-        guild: The guild the invite admits into.
-        channel: The guild channel or group direct message the invite targets.
-        inviter: The account that created the invite, or null.
-        url: Url.
+        code: The invite code.
+        guild_id: The ID of the guild the invite joins, or `None` for a group
+            DM invite.
+        channel_id: The ID of the channel the invite targets, or `None` when
+            the payload has none.
+        inviter_id: The ID of the user who created the invite, or `None` (a
+            custom invite URL has no inviter).
+        raw_data: The invite payload, for fields fluxer.py doesn't model.
+            Hidden from `repr()`.
+        type: The invite type: `0` for a guild, `1` for a group DM. `None`
+            when the payload omits it.
+        member_count: The guild's member count, or the group DM's recipient
+            count. `None` when the payload omits it.
+        presence_count: The guild's online member count, or `None`.
+        expires_at: When the invite stops working, as an ISO 8601 string, or
+            `None` when it never expires.
+        temporary: Whether joining through the invite gives temporary
+            membership, or `None` when the payload omits it.
+        created_at: When the invite was created, as an ISO 8601 string, or
+            `None`.
+        uses: How many users joined through the invite, or `None`.
+        max_uses: The maximum number of joins (`0` is unlimited), or `None`.
+        max_age: The invite's lifetime in seconds (`0` never expires), or
+            `None`. Only set on guild invites.
+        guild: The guild the invite joins, or `None` for a group DM invite or
+            when the payload only has its ID.
+        channel: The channel the invite targets, or `None` when the payload
+            only has its ID.
+        inviter: The user who created the invite, or `None`.
     """
 
     code: str
@@ -203,14 +219,17 @@ class Invite:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> "Invite":
-        """Build a Invite from its decoded payload.
+        """Build an invite from a Fluxer invite or invite metadata object.
+
+        Also accepts invite event payloads, which carry `guild_id`, `channel_id`
+        and `inviter_id` instead of nested objects.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The invite object or event payload.
+            http: HTTP client used by `url` and `delete()`.
 
         Returns:
-            A parsed Invite instance.
+            The parsed invite.
         """
         guild = data.get("guild") or data.get("guild_id")
         channel = data.get("channel") or data.get("channel_id")
@@ -250,28 +269,35 @@ class Invite:
 
     @property
     def url(self) -> str:
-        """Url.
+        """The invite link, on the instance's invite host.
 
-        Returns:
-            The result of this operation.
+        Raises `RuntimeError` when the invite isn't bound to an initialised
+        client.
         """
         return asset_url(self._http, "invite", quote(self.code, safe=""))
 
     async def delete(self) -> None:
-        """Delete.
+        """Delete this invite.
 
-        Returns:
-            None.
+        For a guild invite, its creator can delete it; anyone else needs Manage
+        Guild. For a group DM invite, you need to own the group.
+
+        Raises:
+            RuntimeError: The invite isn't bound to an HTTP client.
+            Forbidden: You don't have permission to delete the invite.
+            NotFound: The invite doesn't exist, or it is the guild's custom
+                invite URL.
+            HTTPException: Deleting the invite failed.
         """
         if self._http is None:
             raise RuntimeError("Invite is not bound to an HTTP client")
         await self._http.delete_invite(self.code)
 
     def __str__(self) -> str:
-        """Return the object's user-facing text representation.
+        """Return the invite URL.
 
         Returns:
-            The result of this operation.
+            The same value as `url`.
         """
         return self.url
 

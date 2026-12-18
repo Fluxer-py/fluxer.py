@@ -1,7 +1,4 @@
-"""Member helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `GuildMember` model: a user's membership in one guild."""
 
 from __future__ import annotations
 
@@ -31,48 +28,55 @@ from .user import User
 
 @dataclass(slots=True)
 class GuildMember:
-    """Represents a member of a guild.
+    """A user's membership in a guild.
 
-    This combines a User object with guild-specific information like
-    nickname, roles, join date, etc.
+    This wraps a [User][fluxer.User] with guild-specific data such as the
+    nickname, roles, join date and timeout. You get members from
+    `Guild.get_member()`, `Guild.fetch_member()`, `Message.author` in guild
+    channels and member events; don't create them yourself. `Member` is an
+    alias of this class.
 
-    A member can be used wherever a User is expected: account attributes
-    (``username``, ``bot``, ``avatar_url``, ...) and ``send()``/``create_dm()``
-    delegate to ``user``, and a member compares and hashes equal to the User
-    with the same ID. Guild-specific profile values use ``guild_*`` names, and
-    ``display_name``/``display_avatar`` prefer the guild value.
+    A member can be used wherever a user is expected: account properties
+    (`username`, `bot`, `avatar_url`, ...) and `send()`/`create_dm()` delegate
+    to `user`, and a member compares and hashes equal to the user with the
+    same ID. Guild-specific profile values use `guild_*` names, and
+    `display_name`/`display_avatar` prefer the guild value.
+    `str(member)` returns `display_name`.
 
     Attributes:
         user: The account the membership belongs to.
-        id: The account ID of this guild member.
-        nick: The nickname the account uses in this guild, or null when none is set.
-        guild_avatar_hash: Guild-specific avatar hash, or None when none is set.
-        guild_banner_hash: Guild-specific banner hash, or None when none is set.
-        guild_accent_color: The guild profile accent colour as packed 24-bit RGB, or null when none is set.
-        roles: The IDs of the roles assigned to the membership (max 250).
-        joined_at: The time the account became a member of this guild.
-        guild_id: Guild identity retained from the payload or operation context.
-        join_source_type: Join source type used by this operation.
-        source_invite_code: Source invite code used by this operation.
-        inviter_id: Identity of the inviter used by this operation.
-        mute: Whether a moderator has muted the member in voice.
-        deaf: Whether a moderator has deafened the member in voice.
-        communication_disabled_until: The time the communication timeout expires, or null when the member is not timed out.
-        profile_flags: The guild member profile flags set on the membership.
-        guild_mention_flags: The reply mention preference that applies only inside this guild.
-        display_name: Guild nickname, or the account's display name.
-        display_avatar: Guild avatar, account avatar, or default avatar.
-        display_avatar_url: URL of display_avatar.
-        mention: Return a string that mentions this member.
-        guild_avatar: The member's guild-specific avatar, if set.
-        guild_avatar_url: URL for the member's guild-specific avatar, if set.
-        guild_banner: The member's guild-specific banner, if set.
-        guild_banner_url: URL for the member's guild-specific banner, if set.
-        status: Published presence status, ``Status.offline`` until a presence arrives.
-        raw_status: Published presence status as the wire string.
-        custom_status: The member's custom status, or None.
-        activity: The custom status as a ``CustomActivity``, or None.
-        activities: The custom status as a one-item tuple, or an empty tuple.
+        nick: The nickname in this guild, or `None` when none is set.
+        guild_avatar_hash: The hash of the guild-specific avatar, or `None`
+            when none is set. Use `guild_avatar` for an [Asset][fluxer.Asset].
+        guild_banner_hash: The hash of the guild-specific profile banner, or
+            `None` when none is set.
+        guild_accent_color: The guild profile accent colour as 24-bit RGB, or
+            `None` when none is set.
+        roles: The IDs of the member's roles (at most 250). The `@everyone`
+            role is never listed.
+        joined_at: When the member joined the guild, as an ISO 8601 string,
+            or `None` if the payload didn't include it.
+        guild_id: The ID of the guild this membership belongs to, or `None`
+            if it wasn't known when the member was built.
+        join_source_type: How the member joined, as a join source type
+            number. Only filled by member search results; otherwise `None`.
+        source_invite_code: The invite code the member joined with. Only
+            filled by member search results; otherwise `None`.
+        inviter_id: The ID of the user whose invite the member joined with.
+            Only filled by member search results; otherwise `None`.
+        mute: Whether the member is muted in voice. Also `True` while a
+            communication timeout is active.
+        deaf: Whether the member is deafened in voice.
+        communication_disabled_until: When the member's communication
+            timeout ends, as an ISO 8601 string, or `None` when they aren't
+            timed out. The time can be in the past; the timeout is only active
+            while it is in the future.
+        profile_flags: The guild member profile flags (`1` shows the default
+            avatar, `2` the default banner in this guild), or `None` when
+            none are set.
+        guild_mention_flags: The reply mention preference for this guild
+            only, or `None` when the member has none here and the account
+            preference (`mention_flags`) applies.
     """
 
     # The underlying user
@@ -120,15 +124,15 @@ class GuildMember:
         guild_id: int | None = None,
     ) -> GuildMember:
         # Parse the nested user object
-        """Build a GuildMember from its decoded payload.
+        """Build a member from a Fluxer guild member payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
-            guild_id: Identity of the guild used by this operation.
+            data: The guild member payload, including its nested `user` object.
+            http: The HTTP client used for API calls on the member, or `None`.
+            guild_id: The guild's ID, for payloads that don't include it.
 
         Returns:
-            A parsed GuildMember instance.
+            The parsed member.
         """
         user = User.from_data(data["user"], http)
 
@@ -155,19 +159,14 @@ class GuildMember:
 
     @property
     def id(self) -> int:
-        """Return the ID of the account represented by this member.
-
-        Returns:
-            The member's account ID.
-        """
+        """The member's user ID."""
         return self.user.id
 
     @property
     def status(self) -> Status:
-        """The member's published presence status.
+        """The member's presence status.
 
-        Returns:
-            The status; ``Status.offline`` until a presence has been received.
+        `Status.offline` until a presence update for the member arrives.
         """
         try:
             return Status(self._status)
@@ -176,31 +175,24 @@ class GuildMember:
 
     @property
     def raw_status(self) -> str:
-        """The member's published presence status as the wire string.
+        """The member's presence status as sent by Fluxer.
 
-        Returns:
-            ``"online"``, ``"idle"``, ``"dnd"``, or ``"offline"``.
+        One of ``"online"``, ``"idle"``, ``"dnd"`` or ``"offline"``.
         """
         return self._status
 
     @property
     def custom_status(self) -> CustomStatus | None:
-        """The member's custom status.
-
-        Returns:
-            The custom status, or None when none is published.
-        """
+        """The member's custom status, or `None` when none is published."""
         return self._custom_status
 
     @property
     def activities(self) -> tuple[CustomActivity, ...]:
-        """The member's activities.
+        """The member's activities, as a tuple.
 
         Fluxer publishes custom statuses only, so this holds at most one
-        ``CustomActivity`` named after the custom status text.
-
-        Returns:
-            A tuple with the custom status, or an empty tuple.
+        `CustomActivity` built from the custom status, and is empty when the
+        member has no custom status.
         """
         custom = self._custom_status
         if custom is None or (custom.text is None and custom.emoji_name is None):
@@ -209,19 +201,20 @@ class GuildMember:
 
     @property
     def activity(self) -> CustomActivity | None:
-        """The member's primary activity, which on Fluxer is its custom status.
+        """The member's custom status as a `CustomActivity`, or `None`.
 
-        Returns:
-            The custom status as a ``CustomActivity``, or None.
+        Fluxer has no other activity types, so this is the first (and only)
+        item of `activities`.
         """
         activities = self.activities
         return activities[0] if activities else None
 
     def is_on_mobile(self) -> bool:
-        """Return whether the member's online status comes from a mobile session.
+        """Return whether the member's status comes from a mobile session.
 
         Returns:
-            Fluxer's ``mobile`` presence flag.
+            The `mobile` flag of the member's last presence update; `False` until
+            one arrives.
         """
         return self._mobile
 
@@ -229,7 +222,8 @@ class GuildMember:
         """Return whether every one of the member's sessions is away.
 
         Returns:
-            Fluxer's ``afk`` presence flag.
+            The `afk` flag of the member's last presence update; `False` until
+            one arrives.
         """
         return self._afk
 
@@ -241,52 +235,31 @@ class GuildMember:
 
     @property
     def display_name(self) -> str:
-        """The best display name for this member.
-
-        Priority: guild nickname > global name > username
-
-        Returns:
-            The result of this operation.
-        """
+        """The name to show for this member: the nickname, else `User.display_name`."""
         return self.nick or self.user.display_name
 
     @property
     def display_avatar(self) -> Asset:
         """The avatar shown for this member in the guild.
 
-        The guild avatar takes precedence over the account avatar; a member with
-        neither shows the account's default avatar.
-
-        Returns:
-            The guild, account, or default avatar asset.
+        The guild avatar if set, else the account avatar, else the default
+        avatar.
         """
         return self.guild_avatar or self.user.display_avatar
 
     @property
     def display_avatar_url(self) -> str:
-        """URL of :attr:`display_avatar`.
-
-        Returns:
-            The URL of the avatar shown for this member.
-        """
+        """The URL of `display_avatar`."""
         return self.display_avatar.url
 
     @property
     def mention(self) -> str:
-        """Return a string that mentions this member.
-
-        Returns:
-            The result of this operation.
-        """
+        """The string that mentions this member, such as ``<@123>``."""
         return f"<@{self.user.id}>"
 
     @property
     def guild_avatar(self) -> Asset | None:
-        """The member's guild-specific avatar, or None when none is set.
-
-        Returns:
-            The guild avatar asset, when set.
-        """
+        """The member's guild-specific avatar, or `None` when none is set."""
         if self.guild_avatar_hash:
             return Asset._from_guild_member_avatar(
                 self._http, self.guild_id, self.user.id, self.guild_avatar_hash
@@ -295,21 +268,13 @@ class GuildMember:
 
     @property
     def guild_avatar_url(self) -> str | None:
-        """URL of :attr:`guild_avatar`, or None when none is set.
-
-        Returns:
-            The guild avatar URL, when set.
-        """
+        """The URL of `guild_avatar`, or `None` when none is set."""
         avatar = self.guild_avatar
         return avatar.url if avatar else None
 
     @property
     def guild_banner(self) -> Asset | None:
-        """The member's guild-specific profile banner, or None when none is set.
-
-        Returns:
-            The guild banner asset, when set.
-        """
+        """The member's guild-specific profile banner, or `None` when none is set."""
         if self.guild_banner_hash:
             return Asset._from_guild_member_banner(
                 self._http, self.guild_id, self.user.id, self.guild_banner_hash
@@ -318,11 +283,7 @@ class GuildMember:
 
     @property
     def guild_banner_url(self) -> str | None:
-        """URL of :attr:`guild_banner`, or None when none is set.
-
-        Returns:
-            The guild banner URL, when set.
-        """
+        """The URL of `guild_banner`, or `None` when none is set."""
         banner = self.guild_banner
         return banner.url if banner else None
 
@@ -330,198 +291,127 @@ class GuildMember:
 
     @property
     def username(self) -> str:
-        """The account username (see :attr:`User.username`).
-
-        Returns:
-            The account username.
-        """
+        """The account username. Same as `User.username`."""
         return self.user.username
 
     @property
     def discriminator(self) -> str | None:
-        """The account discriminator (see :attr:`User.discriminator`).
-
-        Returns:
-            The account discriminator, when known.
-        """
+        """The account discriminator. Same as `User.discriminator`."""
         return self.user.discriminator
 
     @property
     def global_name(self) -> str | None:
-        """The account display name (see :attr:`User.global_name`).
-
-        Returns:
-            The account display name, when set.
-        """
+        """The account display name. Same as `User.global_name`."""
         return self.user.global_name
 
     @property
     def avatar_hash(self) -> str | None:
-        """The account avatar hash; the guild avatar is :attr:`guild_avatar_hash`.
-
-        Returns:
-            The account avatar hash, when set.
-        """
+        """The account avatar hash. The guild avatar hash is `guild_avatar_hash`."""
         return self.user.avatar_hash
 
     @property
     def avatar_color(self) -> int | None:
-        """The account avatar colour (see :attr:`User.avatar_color`).
-
-        Returns:
-            The packed RGB colour, when known.
-        """
+        """The 24-bit RGB colour taken from the account avatar, or `None`."""
         return self.user.avatar_color
 
     @property
     def banner_hash(self) -> str | None:
-        """The account banner hash; the guild banner is :attr:`guild_banner_hash`.
-
-        Returns:
-            The account banner hash, when set.
-        """
+        """The account banner hash. The guild banner hash is `guild_banner_hash`."""
         return self.user.banner_hash
 
     @property
     def banner_color(self) -> int | None:
-        """The account banner colour (see :attr:`User.banner_color`).
-
-        Returns:
-            The packed RGB colour, when known.
-        """
+        """The 24-bit RGB colour taken from the account banner, or `None`."""
         return self.user.banner_color
 
     @property
     def accent_color(self) -> int | None:
-        """The account accent colour; the guild value is :attr:`guild_accent_color`.
-
-        Returns:
-            The packed RGB colour, when set.
-        """
+        """The account accent colour. The guild value is `guild_accent_color`."""
         return self.user.accent_color
 
     @property
     def mention_flags(self) -> int | None:
-        """The account reply mention preference; see :attr:`guild_mention_flags`.
+        """The account-level reply mention preference.
 
-        Returns:
-            The account-level preference, when set.
+        The guild-only preference is `guild_mention_flags`.
         """
         return self.user.mention_flags
 
     @property
     def bot(self) -> bool:
-        """Whether the account is a bot (see :attr:`User.bot`).
-
-        Returns:
-            Whether the account is a bot.
-        """
+        """Whether the account is a bot."""
         return self.user.bot
 
     @property
     def system(self) -> bool:
-        """Whether the account is a Fluxer system account (see :attr:`User.system`).
-
-        Returns:
-            Whether the account is a system account.
-        """
+        """Whether the account is a Fluxer system account."""
         return self.user.system
 
     @property
     def flags(self) -> int:
-        """Public account flags (see :attr:`User.flags`).
-
-        Returns:
-            The public flag mask.
-        """
+        """The account's public user flags as an integer bit mask."""
         return self.user.flags
 
     @property
     def bio(self) -> str | None:
-        """The account biography (see :attr:`User.bio`).
-
-        Returns:
-            The biography, when known.
-        """
+        """The account biography, or `None`."""
         return self.user.bio
 
     @property
     def pronouns(self) -> str | None:
-        """The account pronouns (see :attr:`User.pronouns`).
-
-        Returns:
-            The pronouns, when known.
-        """
+        """The account pronouns, or `None`."""
         return self.user.pronouns
 
     @property
     def created_at(self) -> datetime:
-        """When the account was created (see :attr:`User.created_at`).
-
-        Returns:
-            The account creation time.
-        """
+        """When the account was created, in UTC."""
         return self.user.created_at
 
     @property
     def avatar(self) -> Asset | None:
-        """The account avatar; :attr:`guild_avatar` is the guild-specific one.
-
-        Returns:
-            The account avatar asset, when set.
-        """
+        """The account avatar, or `None`. The guild avatar is `guild_avatar`."""
         return self.user.avatar
 
     @property
     def default_avatar(self) -> Asset:
-        """The account's default avatar (see :attr:`User.default_avatar`).
-
-        Returns:
-            The default avatar asset.
-        """
+        """The default avatar Fluxer shows for the account."""
         return self.user.default_avatar
 
     @property
     def banner(self) -> Asset | None:
-        """The account banner; :attr:`guild_banner` is the guild-specific one.
-
-        Returns:
-            The account banner asset, when set.
-        """
+        """The account banner, or `None`. The guild banner is `guild_banner`."""
         return self.user.banner
 
     @property
     def avatar_url(self) -> str | None:
-        """The account avatar URL; :attr:`display_avatar` prefers the guild avatar.
+        """The URL of the account avatar, or `None` when it is the default.
 
-        Returns:
-            The account avatar URL, or None when the default avatar is used.
+        Use `display_avatar_url` to prefer the guild avatar.
         """
         return self.user.avatar_url
 
     @property
     def default_avatar_url(self) -> str:
-        """The account's default avatar URL (see :attr:`User.default_avatar_url`).
-
-        Returns:
-            The default avatar URL.
-        """
+        """The URL of `default_avatar`."""
         return self.user.default_avatar_url
 
     @property
     def banner_url(self) -> str | None:
-        """The account banner URL (see :attr:`User.banner_url`).
-
-        Returns:
-            The account banner URL, when set.
-        """
+        """The URL of the account banner, or `None` when there is none."""
         return self.user.banner_url
 
     async def create_dm(self) -> Channel:
         """Open a DM channel with this member's account.
 
+        Same as `User.create_dm()`.
+
         Returns:
-            The Channel object for the DM.
+            The DM channel.
+
+        Raises:
+            RuntimeError: The user is not bound to an HTTP client.
+            Forbidden: You can't open a DM with this user.
+            HTTPException: Opening the DM failed.
         """
         return await self.user.create_dm()
 
@@ -535,18 +425,25 @@ class GuildMember:
         files: list[File] | None = None,
         **kwargs: Any,
     ) -> Message:
-        """Send a DM to this member's account.
+        """Send a direct message to this member's account.
+
+        Same as `User.send()`.
 
         Args:
-            content: The message content.
+            content: The message text.
             embed: A single embed to include.
-            embeds: Multiple embeds to include.
-            file: A single File object to attach.
-            files: Multiple File objects to attach.
-            **kwargs: Additional options forwarded to the underlying operation.
+            embeds: A list of embeds to include.
+            file: A single file to attach.
+            files: A list of files to attach.
+            **kwargs: Other keyword arguments accepted by `Channel.send()`.
 
         Returns:
-            The sent Message object.
+            The message that was sent.
+
+        Raises:
+            RuntimeError: The user is not bound to an HTTP client.
+            Forbidden: You can't message this user.
+            HTTPException: Opening the DM or sending the message failed.
         """
         return await self.user.send(
             content, embed=embed, embeds=embeds, file=file, files=files, **kwargs
@@ -554,14 +451,22 @@ class GuildMember:
 
     # -- Role Management Methods --
     async def add_role(self, role_id: int, *, reason: str | None = None) -> None:
-        """Add a role to this member.
+        """Give this member a role.
+
+        You need the `MANAGE_ROLES` permission and a higher role than the one you
+        add, unless you own the guild. On success the role ID is appended to
+        `roles`.
 
         Args:
-            role_id: Role ID to add
-            reason: Reason for audit log
+            role_id: The ID of the role to add.
+            reason: The reason shown in the audit log.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The member has no HTTP client or guild ID attached.
+            Forbidden: You lack the permission to add this role.
+            NotFound: The member or role doesn't exist.
+            HTTPException: Adding the role failed, for example because it is the
+                `@everyone` role.
         """
         if not self._http:
             raise RuntimeError("Cannot add role without HTTPClient")
@@ -576,14 +481,21 @@ class GuildMember:
             self.roles.append(role_id)
 
     async def remove_role(self, role_id: int, *, reason: str | None = None) -> None:
-        """Remove a role from this member.
+        """Take a role away from this member.
+
+        You need the `MANAGE_ROLES` permission and a higher role than the one you
+        remove, unless you own the guild. On success the role ID is removed from
+        `roles`.
 
         Args:
-            role_id: Role ID to remove
-            reason: Reason for audit log
+            role_id: The ID of the role to remove.
+            reason: The reason shown in the audit log.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The member has no HTTP client or guild ID attached.
+            Forbidden: You lack the permission to remove this role.
+            NotFound: The member or role doesn't exist.
+            HTTPException: Removing the role failed.
         """
         if not self._http:
             raise RuntimeError("Cannot remove role without HTTPClient")
@@ -598,25 +510,33 @@ class GuildMember:
             self.roles.remove(role_id)
 
     def has_role(self, role_id: int) -> bool:
-        """Check if this member has a specific role.
+        """Return whether this member has a role.
+
+        Checks the cached `roles` list; no request is made.
 
         Args:
-            role_id: Role ID to check
+            role_id: The ID of the role to look for.
 
         Returns:
-            True if member has the role, False otherwise
+            `True` if `role_id` is in `roles`.
         """
         return role_id in self.roles
 
     # -- Moderation Methods --
     async def kick(self, *, reason: str | None = None) -> None:
-        """Kick (remove) this member from the guild.
+        """Remove this member from the guild.
+
+        You need the `KICK_MEMBERS` permission and a higher role than the member.
+        They can rejoin with a new invite.
 
         Args:
-            reason: Reason for audit log
+            reason: The reason shown in the audit log.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The member has no HTTP client or guild ID attached.
+            Forbidden: You lack the permission to kick this member.
+            NotFound: The member isn't in the guild, or is you or the owner.
+            HTTPException: Kicking the member failed.
         """
         if not self._http:
             raise RuntimeError("Cannot kick member without HTTPClient")
@@ -634,13 +554,26 @@ class GuildMember:
     ) -> None:
         """Ban this member from the guild.
 
-        Args:
-            delete_message_days: Number of days to delete messages for (0-7)
-            delete_message_seconds: Number of seconds to delete messages for (0-604800)
-            reason: Reason for audit log
+        You need the `BAN_MEMBERS` permission and your highest role must be above
+        the member's. Fluxer also removes the member from the guild.
 
-        Returns:
-            None.
+        Args:
+            delete_message_days: How many days of the member's guild messages to
+                delete (0 to 7). Ignored by Fluxer when `delete_message_seconds`
+                is set.
+            delete_message_seconds: How many seconds of the member's guild
+                messages to delete (0 to 604800).
+            reason: The reason shown in the audit log and stored on the ban.
+
+        Raises:
+            RuntimeError: The member has no HTTP client or guild ID attached.
+            Forbidden: You lack the permission to ban this member.
+            NotFound: The user doesn't exist, or is you.
+            HTTPException: Banning the member failed.
+
+        Note:
+            This always creates a permanent ban. Use `Guild.ban()` for a
+            temporary ban.
         """
         if not self._http:
             raise RuntimeError("Cannot ban member without HTTPClient")
@@ -658,14 +591,27 @@ class GuildMember:
     async def timeout(
         self, *, until: str | None = None, reason: str | None = None
     ) -> "GuildMember":
-        """Timeout this member (or remove timeout).
+        """Time out this member, or end their timeout.
+
+        A timed-out member can't send messages, react or speak in voice until the
+        timeout ends. You need the `MODERATE_MEMBERS` permission and a higher role
+        than the member, and you can't time out a member with `ADMINISTRATOR`.
+        On success `communication_disabled_until` is updated in place.
 
         Args:
-            until: ISO 8601 timestamp for when timeout expires (None to remove timeout)
-            reason: Reason for audit log
+            until: When the timeout ends, as an ISO 8601 timestamp string. Pass
+                `None` (or a past time) to end an active timeout.
+            reason: The reason shown in the audit log.
 
         Returns:
-            Updated GuildMember object
+            This member.
+
+        Raises:
+            RuntimeError: The member has no HTTP client or guild ID attached.
+            Forbidden: You lack the permission to time out this member.
+            NotFound: The member isn't in the guild.
+            HTTPException: The request failed, for example because `until` is
+                more than 365 days ahead.
         """
         if not self._http:
             raise RuntimeError("Cannot timeout member without HTTPClient")
@@ -690,21 +636,40 @@ class GuildMember:
         communication_disabled_until: str | None | UnsetType = UNSET,
         reason: str | None = None,
     ) -> "GuildMember":
-        """Edit this member and return an independent HTTP snapshot.
+        """Edit this member.
 
-        The receiving member remains unchanged until a Gateway update arrives.
+        Only the arguments you pass are changed. Each change needs its own
+        permission and, except for `roles`, a higher role than the member: `nick`
+        needs `MANAGE_NICKNAMES`, `roles` needs `MANAGE_ROLES`, a timeout needs
+        `MODERATE_MEMBERS`, `mute` needs `MUTE_MEMBERS`, `deaf` needs
+        `DEAFEN_MEMBERS` and `channel_id` needs `MOVE_MEMBERS`. The guild owner
+        skips these checks.
+
+        This member is not updated; the returned member is an independent copy
+        that the cache replaces when the gateway update arrives.
 
         Args:
-            nick: New nickname (None to remove)
-            roles: List of role IDs to set (replaces all roles)
-            mute: Whether to mute in voice channels
-            deaf: Whether to deafen in voice channels
-            channel_id: Voice channel to move member to
-            communication_disabled_until: Timeout timestamp (ISO 8601)
-            reason: Reason for audit log
+            nick: The new nickname, or `None` to clear it.
+            roles: The member's complete new role list, as IDs. Roles left out are
+                removed.
+            mute: Whether the member is muted in voice.
+            deaf: Whether the member is deafened in voice.
+            channel_id: The voice channel to move the member into, or `None` to
+                disconnect them from voice.
+            communication_disabled_until: When the member's timeout ends, as an
+                ISO 8601 string, or `None` to end it.
+            reason: The reason shown in the audit log.
 
         Returns:
-            Updated GuildMember snapshot with independent user and role data.
+            The updated member.
+
+        Raises:
+            RuntimeError: The member has no HTTP client or guild ID attached.
+            Forbidden: You lack a permission or role needed for one of the
+                changes.
+            NotFound: The member isn't in the guild.
+            HTTPException: Editing the member failed, for example because they
+                aren't in voice when moving them.
         """
         if not self._http:
             raise RuntimeError("Cannot edit member without HTTPClient")
@@ -733,32 +698,17 @@ class GuildMember:
         return updated
 
     def __eq__(self, other: object) -> bool:
-        """Compare by account ID with another member or a User.
-
-        Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether both refer to the same account.
-        """
+        """Return whether `other` is a member or user with the same ID."""
         if isinstance(other, (GuildMember, User)):
             return self.id == other.id
         return NotImplemented
 
     def __hash__(self) -> int:
-        """Hash by account ID, matching the equivalent User.
-
-        Returns:
-            The account ID hash.
-        """
+        """Return a hash of the user ID, the same as the matching `User`."""
         return hash(self.id)
 
     def __str__(self) -> str:
-        """Return the member's display name.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return `display_name`."""
         return self.display_name
 
 

@@ -1,6 +1,8 @@
-"""Central ownership of Fluxer Gateway entities and bounded cache indexes.
+"""`ConnectionState`, the internal cache that Gateway events keep up to date.
 
-HTTP snapshots are parsed separately and never write through to live state.
+It owns the live guilds, channels, members, users, messages and voice states,
+and turns each Gateway dispatch into the `on_*` events the client fires. Objects
+fetched over HTTP are snapshots and never write into this cache.
 """
 
 from __future__ import annotations
@@ -75,7 +77,7 @@ def _slot_names(cls: type) -> tuple[str, ...]:
 
 
 def _shallow_copy(obj: _T) -> _T:
-    """Snapshot an entity for ``before`` arguments, like discord.py's copy.copy.
+    """Snapshot an entity for ``before`` arguments with a shallow copy.
 
     Attributes are shared, not copied, and read-only collection views are kept
     as they are instead of going through the model's ``__setattr__``.
@@ -156,10 +158,10 @@ class ConnectionState:
         users: Weak identity map for referenced users.
         guilds: Live guilds indexed by ID.
         channels: Shared channel index.
-        members: Read-only view over guild-owned memberships.
         messages: Bounded message index in retention order.
         voice_states: Voice connections indexed by guild and participant identity.
         allowed_mentions: Client-wide mention policy merged into every send.
+        shard_count: Total Gateway shards, or None when the client is unsharded.
     """
 
     http: HTTPClient | None = None
@@ -167,6 +169,9 @@ class ConnectionState:
     cache_members: bool = True
     max_private_channels: int | None | UnsetType = UNSET
     allowed_mentions: AllowedMentions | None = None
+    shard_count: int | None = None
+    # Shard whose dispatch is being parsed; set only by AutoShardedClient.
+    _dispatch_shard: int | None = None
     user: User | None = None
     users: WeakValueDictionary[int, User] = field(default_factory=WeakValueDictionary)
     guilds: dict[int, Guild] = field(default_factory=dict)
@@ -213,10 +218,9 @@ class ConnectionState:
 
     @property
     def members(self) -> Mapping[tuple[int, int], GuildMember]:
-        """Read memberships through the owning guilds.
+        """A read-only view of every cached member, keyed by `(guild_id, user_id)`.
 
-        Returns:
-            A view without an additional member cache.
+        Members live on their guilds; this view reads through them.
         """
         return _MemberView(self)
 
@@ -242,13 +246,46 @@ class ConnectionState:
         ):
             cache.clear()
 
-    def _interrupt(self) -> None:
+    def _guild_shard(self, guild_id: int) -> int:
+        """Return the shard that owns a guild: ``(guild_id >> 22) % shard_count``."""
+        if not self.shard_count:
+            return 0
+        return (int(guild_id) >> 22) % self.shard_count
+
+    def _interrupt(self, shard_id: int | None = None) -> None:
+        """Invalidate non-replayable request state after a disconnect.
+
+        Args:
+            shard_id: Only touch guilds owned by this shard; None touches all.
+        """
+
+        def owned(guild_id: int) -> bool:
+            return shard_id is None or self._guild_shard(guild_id) == shard_id
+
         for guild in self.guilds.values():
-            guild._member_cache_complete = False
+            if owned(guild.id):
+                guild._member_cache_complete = False
         for guild_id in tuple(self._member_requests):
-            self._discard_member_request(guild_id)
-        self._member_ranges.clear()
-        self._member_lists.clear()
+            if owned(guild_id):
+                self._discard_member_request(guild_id)
+        for cache in (self._member_ranges, self._member_lists):
+            for guild_id in tuple(cache):
+                if owned(guild_id):
+                    del cache[guild_id]
+
+    def _clear_shard(self, shard_id: int) -> None:
+        """Forget what one shard's new session replaces, keeping other shards' guilds.
+
+        Guild-less state (private channels) belongs to shard 0, which is the only
+        shard that receives account and direct message events.
+        """
+        self._interrupt(shard_id)
+        for guild_id in tuple(self.guilds):
+            if self._guild_shard(guild_id) == shard_id:
+                self._drop_guild(guild_id)
+        if shard_id == 0:
+            for channel_id in tuple(self._private_channels):
+                self._remove_channel(channel_id)
 
     def store_user(self, data: dict[str, Any]) -> User:
         """Hydrate a shared user without downgrading ID-only references.
@@ -564,8 +601,8 @@ class ConnectionState:
     def _uncache_thread(self, thread_id: int) -> Channel | None:
         """Drop a thread that still exists, keeping its cached messages.
 
-        Matches discord.py's ``Guild._remove_thread``. Deleted threads go through
-        ``_remove_channel`` instead, which also purges their messages.
+        Deleted threads go through ``_remove_channel`` instead, which also purges
+        their messages.
         """
         thread = self.channels.pop(thread_id, None)
         guild_id = thread.guild_id if thread is not None else None
@@ -657,6 +694,19 @@ class ConnectionState:
         for key in tuple(self._voice_tombstones):
             if key[0] == guild_id:
                 del self._voice_tombstones[key]
+
+    def _drop_guild(self, guild_id: int) -> Guild | None:
+        """Remove a guild with its channels, threads, messages and voice states."""
+        guild = self.guilds.get(guild_id)
+        if guild is not None:
+            for channel_id in tuple(guild._channels):
+                self._remove_channel(channel_id)
+            for thread_id in tuple(guild._threads):
+                self._remove_channel(thread_id)
+        for message_id in tuple(self._guild_messages.get(guild_id, ())):
+            self.remove_message(message_id)
+        self._clear_guild_voice(guild_id)
+        return self.guilds.pop(guild_id, None)
 
     def _guild_snapshot(self, data: dict[str, Any]) -> Guild:
         data = {**data.get("properties", {}), **data}
@@ -757,7 +807,10 @@ class ConnectionState:
     # -- Session -------------------------------------------------------------
 
     def _parse_ready(self, data: dict[str, Any]) -> _Events:
-        self.clear()
+        if self._dispatch_shard is None:
+            self.clear()
+        else:
+            self._clear_shard(self._dispatch_shard)
         users = [self.store_user(item) for item in data.get("users", [])]
         self.user = self.store_user(data["user"])
         if self.http is not None:
@@ -840,15 +893,7 @@ class ConnectionState:
             if was_available:
                 events.append(("on_guild_unavailable", (guild,)))
         else:
-            if guild is not None:
-                for channel_id in tuple(guild._channels):
-                    self._remove_channel(channel_id)
-                for thread_id in tuple(guild._threads):
-                    self._remove_channel(thread_id)
-            for message_id in tuple(self._guild_messages.get(guild_id, ())):
-                self.remove_message(message_id)
-            self._clear_guild_voice(guild_id)
-            self.guilds.pop(guild_id, None)
+            self._drop_guild(guild_id)
             if guild is not None:
                 events.append(("on_guild_remove", (guild,)))
         self._discard_member_request(guild_id)
@@ -1094,7 +1139,7 @@ class ConnectionState:
             if parent is not None and parent.type in _FORUM_TYPES:
                 parent.last_message_id = thread.id
             events.append(("on_thread_create", (thread,)))
-            # The creator is a member, which discord.py reports as a join too.
+            # The creator is a member, so this is a join too, like the equivalent.
             if thread._me is not None:
                 events.append(("on_thread_join", (thread,)))
         elif cached is None or (thread._me is not None and not was_member):
@@ -1114,7 +1159,7 @@ class ConnectionState:
         raw.thread = thread if cached is not None else None
         events: _Events = [("on_raw_thread_update", (raw,))]
         if thread.archived:
-            # discord.py keeps only active threads cached.
+            # Only active threads stay cached, like the equivalent.
             self._uncache_thread(thread.id)
         if before is not None:
             events.append(("on_thread_update", (before, thread)))
@@ -1313,7 +1358,7 @@ class ConnectionState:
         return events + self._raw("PRESENCE_UPDATE", data)
 
     def _parse_presence_update_bulk(self, data: dict[str, Any]) -> _Events:
-        # Like presences inside a Discord Guild Create: applied without events.
+        # Like the presences in GUILD_CREATE: applied without events.
         guild_id = int(data["guild_id"]) if data.get("guild_id") else None
         for presence in data.get("presences", []):
             raw = RawPresenceUpdateEvent(presence, guild_id=guild_id)
@@ -1533,7 +1578,7 @@ class ConnectionState:
         guild_id = int(data["guild_id"]) if data.get("guild_id") else None
         user_id = int(data["user_id"]) if data.get("user_id") else None
         if guild_id is None or user_id is None:
-            # A call participant; Fluxer calls have no discord.py voice event.
+            # A call participant; calls have no equivalent voice event.
             self._store_voice_state(data)
             return []
         previous = self.voice_states.get(guild_id, {}).get(

@@ -1,6 +1,6 @@
 """Console logging setup used by ``Client.run`` and ``fluxer.utils.setup_logging``.
 
-Matches discord.py's ``utils.setup_logging``: a coloured formatter when the
+Works like the equivalent ``utils.setup_logging``: a coloured formatter when the
 stream supports it, with optional ``rich`` output when the ``rich`` extra is
 installed. Only standard-library modules are imported here so that any part of
 the package can import it without a cycle.

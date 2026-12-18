@@ -4,8 +4,8 @@ icon: lucide/radio
 
 # Events
 
-Event names and arguments follow discord.py 2.x wherever Fluxer has the same
-concept, so handlers written for discord.py keep working. Register them the usual
+Event names and arguments are the equivalent ones wherever Fluxer has the same
+concept, so ported handlers keep working. Register them the usual
 ways:
 
 ```py
@@ -28,7 +28,7 @@ does a manual `bot.dispatch("on_<name>", ...)`.
 
 ## How the cache affects events
 
-Like discord.py, some events need the affected object to be cached:
+Like the equivalent, some events need the affected object to be cached:
 
 - `on_message_edit` and `on_message_delete` fire only for messages in the message
   cache, which holds the last `max_messages` messages. The `on_raw_*` variants
@@ -38,8 +38,8 @@ Like discord.py, some events need the affected object to be cached:
 - `on_reaction_add`, `on_reaction_remove`, `on_reaction_clear` and
   `on_reaction_clear_emoji` need the message to be cached.
 
-`before` arguments are shallow snapshots taken just before the update, as in
-discord.py.
+`before` arguments are shallow snapshots taken just before the update, like the
+equivalent.
 
 ## Connection
 
@@ -53,7 +53,7 @@ discord.py.
 
 `on_ready` fires as soon as Fluxer sends Ready. For a bot, every guild is still
 unavailable at that point, and each one then arrives as `on_guild_available`.
-discord.py instead waits for that burst before firing `on_ready`. If your
+The equivalent instead waits for that burst before firing `on_ready`. If your
 `on_ready` reads guild data, use `on_guild_available` for it instead.
 
 Without any `on_error` handler, errors are logged. Overriding `Client.on_error`
@@ -83,7 +83,7 @@ in a subclass replaces that default.
 Threads, forum channels and media channels are all `Channel` objects. A thread
 has `is_thread`, `archived`, `locked`, `parent`, `me` and `thread_members`.
 Active threads are cached in `guild.threads` and `client.get_channel()`, but not
-in `guild.channels`, as in discord.py. Starting, editing and listing threads is
+in `guild.channels`, like the equivalent. Starting, editing and listing threads is
 covered on the [Threads](threads.md) page.
 
 | Event | Arguments | Notes |
@@ -101,11 +101,11 @@ covered on the [Threads](threads.md) page.
 | `on_thread_remove` | `thread` | The bot left or lost access to a thread. |
 | `on_thread_member_join` | `member` | A `ThreadMember`. |
 | `on_thread_member_remove` | `member` | Only for members seen joining since the thread was cached. |
-| `on_raw_thread_update` | `payload` | `RawThreadUpdateEvent`, cached or not. |
+| `on_raw_thread_update` | `payload` | `RawThreadUpdateEvent`, cached thread or not, but only in a cached guild. |
 | `on_raw_thread_delete` | `payload` | `RawThreadDeleteEvent`, cached or not. |
 | `on_raw_thread_member_remove` | `payload` | `RawThreadMembersUpdate`. |
 
-`ThreadMember.id` is the user's ID, as in discord.py, and `ThreadMember.member`
+`ThreadMember.id` is the user's ID, like the equivalent, and `ThreadMember.member`
 is their `GuildMember` when known. Fluxer does not send a thread's full member
 list on connect, so `thread.thread_members` grows from join events only.
 
@@ -125,12 +125,12 @@ receive them.
 | `on_member_ban` | `guild, user` | The cached `GuildMember`, or else a `User` that may hold only `id`. |
 | `on_member_unban` | `guild, user` | A `User`. |
 | `on_presence_update` | `before, after` | Members whose status or custom status changed. |
-| `on_raw_presence_update` | `payload` | `RawPresenceUpdateEvent`, for every presence. |
+| `on_raw_presence_update` | `payload` | `RawPresenceUpdateEvent`, for every `PRESENCE_UPDATE`. Presences from `PRESENCE_UPDATE_BULK` and member chunks are cached without events. |
 
 Fluxer presences have a status and a custom status, and no rich activities.
 `member.status` is a `Status`, `member.custom_status` is a `CustomStatus`, and
 `member.activity` returns the custom status as a `CustomActivity` so
-discord.py-style checks keep working. Fluxer also reports
+ported checks keep working. Fluxer also reports
 `member.is_on_mobile()` and `member.is_afk()`.
 
 Bots receive presences only for members they subscribed to through a lazy
@@ -178,8 +178,8 @@ for them.
 | `on_command_completion` | `ctx` | The command finished without an error. |
 | `on_command_error` | `ctx, error` | See below. |
 
-Command errors go through three levels of handlers, in this order, as in
-discord.py:
+Command errors go through three levels of handlers, in this order, like the
+equivalent:
 
 1. The command's own handler, registered with `@<command>.error`.
 2. The cog's `cog_command_error`, when the command is in a cog that overrides it.
@@ -228,22 +228,24 @@ Every gateway dispatch is also delivered as `on_<name>_data(payload)` with the
 unmodified payload, for example `on_message_reaction_add_data`. Use these when
 you need a field the models do not cover.
 
-Dispatches that have no discord.py equivalent keep their Fluxer names and pass
+Dispatches that have no equivalent keep their Fluxer names and pass
 the payload dict, for example `on_relationship_add`, `on_saved_message_create`,
 `on_call_create`, `on_guild_members_chunk` and `on_guild_ban_add`. Most of them
 also go to `on_fluxer_event(event)` with a typed `RawFluxerEvent`.
 
-These fluxer.py events from before the discord.py names were added keep firing
+These fluxer.py events from before the equivalent names were added keep firing
 alongside them: `on_channel_create`, `on_channel_update`, `on_channel_delete`,
 `on_channel_pins_update`, `on_guild_member_update`, `on_message_delete_bulk` and
 `on_typing_start`.
 
-## discord.py events with no Fluxer equivalent
+## Events that never fire
 
-Fluxer has no feature behind these, so they never fire: application commands and
-interactions, AutoMod, scheduled events, stage instances, soundboard sounds,
-polls, entitlements and subscriptions, integrations, and voice channel effects.
+!!! info "Coming from discord.py"
+    Fluxer has no feature behind these discord.py events, so they never fire:
+    application commands and interactions, AutoMod, scheduled events, stage
+    instances, soundboard sounds, polls, entitlements and subscriptions,
+    integrations, and voice channel effects.
 
 The shard events `on_shard_connect`, `on_shard_disconnect`, `on_shard_ready` and
-`on_shard_resumed` also never fire, because fluxer.py does not run several
-shards from one client.
+`on_shard_resumed` fire only on `AutoShardedClient` and `AutoShardedBot`; see
+[Sharding](sharding.md#shard-events).

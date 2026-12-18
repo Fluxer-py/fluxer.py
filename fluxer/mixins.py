@@ -1,45 +1,35 @@
-"""Mixins helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Mixins that give ID-based models equality and hashing."""
 
 from __future__ import annotations
 
 
 class EqualityComparable:
-    """Equality Comparable data and behaviour.
+    """Mixin that makes two instances equal when they share a class and an ID.
 
     Attributes:
-        id: Identity of the object used by this operation.
+        id: The snowflake ID compared by `==`.
     """
 
     id: int
 
     def __eq__(self, other: object) -> bool:
-        """Compare this object with another value using its identity semantics.
+        """Return whether `other` is the same class and has the same ID.
 
         Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
+            other: The value to compare with.
         """
         return isinstance(other, self.__class__) and other.id == self.id
 
 
 class Hashable(EqualityComparable):
-    """Hashable data and behaviour.
+    """Mixin that adds ID-based hashing on top of `EqualityComparable`.
 
     Attributes:
-        id: Identity of the object used by this operation.
+        id: The snowflake ID used for equality and hashing.
     """
 
     def __hash__(self) -> int:
-        """Return the hash used for identity-based collection lookup.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return a hash derived from the ID."""
         return self.id >> 22
 
 

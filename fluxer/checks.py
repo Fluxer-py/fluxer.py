@@ -1,4 +1,7 @@
-"""Convenience checks for commands using Fluxer roles and permissions."""
+"""Command checks that take Fluxer role names, IDs and `Permissions` values.
+
+They wrap the checks in `fluxer.ext.commands`.
+"""
 
 from __future__ import annotations
 
@@ -11,14 +14,20 @@ from .ext.commands.core import has_permissions, has_role as _has_role
 def has_role(
     name: str | None = None, id: int | str | None = None
 ) -> Callable[[Any], Any]:
-    """Require a role identified by its name or ID.
+    """Add a check that the command author has a specific guild role.
+
+    Pass exactly one of `name` or `id`. The check fetches the author's member and
+    the guild's roles over HTTP each time it runs, and fails in DMs.
 
     Args:
-        name: Case-sensitive role name.
-        id: Role ID, supplied as an integer or decimal string.
+        name: The exact, case-sensitive role name to look for.
+        id: The role's ID, as an integer or a decimal string.
 
     Returns:
-        A command check decorator.
+        A decorator that adds the check to a command.
+
+    Raises:
+        ValueError: Both or neither of `name` and `id` were given.
     """
     if (name is None) == (id is None):
         raise ValueError("Specify exactly one of name or id")
@@ -26,13 +35,23 @@ def has_role(
 
 
 def has_permission(permission: Permissions) -> Callable[[Any], Any]:
-    """Require every bit in a Fluxer permission mask.
+    """Add a check that the command author has every permission in a mask.
+
+    Combine flags with `|`, e.g. `Permissions.KICK_MEMBERS | Permissions.BAN_MEMBERS`.
+    The check uses the author's effective permissions in the invoking channel,
+    including channel overwrites, and works like
+    `commands.has_permissions(kick_members=True, ...)`. It fails in DMs and raises
+    `MissingPermissions` when a permission is missing.
 
     Args:
-        permission: One or more combined permission flags.
+        permission: The permission, or combined permissions, the author must have.
 
     Returns:
-        A command check decorator.
+        A decorator that adds the check to a command.
+
+    Raises:
+        TypeError: `permission` is not a `Permissions` value.
+        ValueError: `permission` contains bits that are not a known permission.
     """
     if not isinstance(permission, Permissions):
         raise TypeError("permission must be a Permissions value")

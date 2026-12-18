@@ -1,7 +1,4 @@
-"""Emoji helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `Emoji` model for guild custom emojis."""
 
 from __future__ import annotations
 
@@ -17,19 +14,26 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class Emoji(_AssetBacked):
-    """Represents a custom emoji in a Fluxer guild.
+    """A custom emoji owned by a guild.
+
+    You get these from `Guild.emojis` or `Guild.fetch_emojis()`; don't create
+    them yourself. `str(emoji)` gives the text that renders the emoji in a
+    message, such as ``<:name:123>`` or ``<a:name:123>``.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        name: Name to assign or resolve in this operation.
-        animated: Whether the stored image is animated.
-        asset: The emoji image.
-        url: URL of the emoji image.
-        guild_id: Guild identity retained from the payload or operation context.
-        roles: Compatibility list; Fluxer expressions have no role restrictions.
-        managed: Compatibility flag defaulting to False; not a Fluxer expression field.
-        available: Compatibility flag defaulting to True; not a server availability guarantee.
-        user: Uploader account when supplied by the guild expression list.
+        id: The emoji's ID.
+        name: The emoji's name (2-32 characters).
+        animated: Whether the emoji image is animated.
+        guild_id: The ID of the guild that owns the emoji, or `None` when it
+            isn't known.
+        roles: Role IDs the emoji is limited to. Fluxer emojis have no role
+            restrictions, so this is normally empty; kept for compatibility.
+        managed: Whether an integration manages the emoji. Not a Fluxer field;
+            `False` unless the payload carries it.
+        available: Whether the emoji can be used. Not a Fluxer field; `True`
+            unless the payload carries it.
+        user: The account that uploaded the emoji. Fluxer only sends it when
+            listing a guild's emojis, so it is usually `None` elsewhere.
     """
 
     id: int
@@ -52,15 +56,16 @@ class Emoji(_AssetBacked):
         *,
         guild_id: int | None = None,
     ) -> Emoji:
-        """Build a Emoji from its decoded payload.
+        """Build an emoji from an API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
-            guild_id: Identity of the guild used by this operation.
+            data: The emoji payload.
+            http: The HTTP client to bind, or `None` for an unbound emoji.
+            guild_id: The owning guild's ID; takes priority over `guild_id` in the
+                payload.
 
         Returns:
-            A parsed Emoji instance.
+            The parsed emoji.
         """
         return cls(
             id=int(data["id"]),
@@ -80,16 +85,17 @@ class Emoji(_AssetBacked):
     async def delete(self, *, reason: str | None = None) -> None:
         """Delete this emoji from its guild.
 
+        The uploader needs `CREATE_EXPRESSIONS`; anyone else needs
+        `MANAGE_EXPRESSIONS`.
+
         Args:
-            reason: Reason for deletion (shows in audit log)
+            reason: The reason shown in the guild's audit log.
 
         Raises:
-            Forbidden: You don't have permission to delete emojis
-            NotFound: Emoji doesn't exist
-            HTTPException: Deleting the emoji failed
-
-        Returns:
-            None.
+            RuntimeError: The emoji has no HTTP client or no `guild_id`.
+            Forbidden: You don't have permission to delete the emoji.
+            NotFound: The emoji doesn't exist.
+            HTTPException: Deleting the emoji failed.
         """
         if not self._http:
             raise RuntimeError("Cannot delete emoji without HTTPClient")
@@ -100,31 +106,22 @@ class Emoji(_AssetBacked):
 
     @property
     def asset(self) -> Asset:
-        """The emoji image.
+        """The emoji image as an `Asset`.
 
-        Returns:
-            The image asset; animated emojis request animated output.
+        For animated emojis the asset requests the animated image.
         """
         return Asset._from_emoji(self._http, self.id, self.animated)
 
     @property
     def url(self) -> str:
-        """URL of the emoji image.
-
-        Returns:
-            The image URL.
-        """
+        """The URL of the emoji image."""
         return self.asset.url
 
     def _require_asset(self) -> Asset:
         return self.asset
 
     def __str__(self) -> str:
-        """Return the object's user-facing text representation.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return the message markup for the emoji, such as ``<:name:123>``."""
         return f"<{'a' if self.animated else ''}:{self.name}:{self.id}>"
 
 

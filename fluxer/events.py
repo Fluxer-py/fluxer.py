@@ -1,6 +1,9 @@
-"""Events helpers and public types for fluxer.py.
+"""Typed wrappers for Fluxer gateway events, delivered to `on_fluxer_event`.
 
-This module documents the existing implementation and its supported public surface.
+Gateway events that have no equivalent, and some modeled ones, are also
+dispatched as `on_fluxer_event(event)`. The event is a `RawFluxerEvent`, or one of
+its subclasses for a known family of Fluxer events, holding the event name and its
+unmodified payload.
 """
 
 from __future__ import annotations
@@ -11,11 +14,23 @@ from typing import Any
 
 @dataclass(slots=True)
 class RawFluxerEvent:
-    """Typed fallback for Fluxer gateway events without first-class models yet.
+    """A Fluxer gateway event passed to `on_fluxer_event`.
+
+    Events of a known family arrive as one of the subclasses in this module, so
+    you can tell them apart with `isinstance`; any other event arrives as a
+    plain `RawFluxerEvent`. The payload isn't parsed into models.
+
+    Example:
+        ```python
+        @client.event
+        async def on_fluxer_event(event):
+            if isinstance(event, fluxer.events.RelationshipEvent):
+                print(event.name, event.data)
+        ```
 
     Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+        name: The gateway event name, such as `"RELATIONSHIP_ADD"`.
+        data: The event payload exactly as Fluxer sent it, usually a `dict`.
     """
 
     name: str
@@ -24,11 +39,10 @@ class RawFluxerEvent:
 
 @dataclass(slots=True)
 class SavedMessageEvent(RawFluxerEvent):
-    """Saved Message Event data and behaviour.
+    """A Saved Message Create or Saved Message Delete event.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    Sent when the current user saves or unsaves a message. Has the same `name`
+    and `data` fields as `RawFluxerEvent`.
     """
 
     pass
@@ -36,11 +50,10 @@ class SavedMessageEvent(RawFluxerEvent):
 
 @dataclass(slots=True)
 class FavoriteMemeEvent(RawFluxerEvent):
-    """Favorite Meme Event data and behaviour.
+    """A Favorite Meme Create, Update or Delete event.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    Sent when the current user saves, changes or deletes a favorite meme. Has
+    the same `name` and `data` fields as `RawFluxerEvent`.
     """
 
     pass
@@ -48,11 +61,11 @@ class FavoriteMemeEvent(RawFluxerEvent):
 
 @dataclass(slots=True)
 class RelationshipEvent(RawFluxerEvent):
-    """Relationship Event data and behaviour.
+    """A Relationship Add, Update or Remove event.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    Sent when one of the current user's relationships (friends, blocks, friend
+    requests) changes. Has the same `name` and `data` fields as
+    `RawFluxerEvent`.
     """
 
     pass
@@ -60,11 +73,12 @@ class RelationshipEvent(RawFluxerEvent):
 
 @dataclass(slots=True)
 class UserSettingsEvent(RawFluxerEvent):
-    """User Settings Event data and behaviour.
+    """An event about the current user's account.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    Covers every `USER_*` event (such as User Update, User Settings Update,
+    User Guild Settings Update and User Note Update), Auth Session Change and
+    WebAuthn Credentials Update. Has the same `name` and `data` fields as
+    `RawFluxerEvent`.
     """
 
     pass
@@ -72,11 +86,9 @@ class UserSettingsEvent(RawFluxerEvent):
 
 @dataclass(slots=True)
 class GuildMemberListUpdateEvent(RawFluxerEvent):
-    """Guild Member List Update Event data and behaviour.
+    """A Guild Member List Update event, for a subscribed member list.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    Has the same `name` and `data` fields as `RawFluxerEvent`.
     """
 
     pass
@@ -84,11 +96,11 @@ class GuildMemberListUpdateEvent(RawFluxerEvent):
 
 @dataclass(slots=True)
 class ChannelUpdateBulkEvent(RawFluxerEvent):
-    """Channel Update Bulk Event data and behaviour.
+    """A Channel Update Bulk event, sent when one operation changes several channels.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    fluxer.py also applies each channel update to the cache and fires the usual
+    channel update events. Has the same `name` and `data` fields as
+    `RawFluxerEvent`.
     """
 
     pass
@@ -96,11 +108,9 @@ class ChannelUpdateBulkEvent(RawFluxerEvent):
 
 @dataclass(slots=True)
 class GuildRoleUpdateBulkEvent(RawFluxerEvent):
-    """Guild Role Update Bulk Event data and behaviour.
+    """A Guild Role Update Bulk event, sent when several roles change at once.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    Has the same `name` and `data` fields as `RawFluxerEvent`.
     """
 
     pass
@@ -108,11 +118,10 @@ class GuildRoleUpdateBulkEvent(RawFluxerEvent):
 
 @dataclass(slots=True)
 class EntranceSoundPlayEvent(RawFluxerEvent):
-    """Entrance Sound Play Event data and behaviour.
+    """An Entrance Sound Play event.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    Sent when a participant's entrance sound plays in a voice channel. Has the
+    same `name` and `data` fields as `RawFluxerEvent`.
     """
 
     pass
@@ -120,25 +129,25 @@ class EntranceSoundPlayEvent(RawFluxerEvent):
 
 @dataclass(slots=True)
 class RecentMentionDeleteEvent(RawFluxerEvent):
-    """Recent Mention Delete Event data and behaviour.
+    """A Recent Mention Delete event.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+    Sent when the current user removes a message from their recent mentions.
+    Has the same `name` and `data` fields as `RawFluxerEvent`.
     """
 
     pass
 
 
 def fluxer_event_from_dispatch(name: str, data: Any) -> RawFluxerEvent:
-    """Wrap a raw dispatch in the existing typed event family.
+    """Wrap a gateway dispatch in the matching `RawFluxerEvent` subclass.
 
     Args:
-        name: Name to assign or resolve in this operation.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+        name: The gateway event name, such as `"SAVED_MESSAGE_CREATE"`.
+        data: The event payload.
 
     Returns:
-        The result of this operation.
+        The event wrapped in the subclass for its family, or a plain
+        `RawFluxerEvent` when no subclass matches.
     """
     if name.startswith("SAVED_MESSAGE_"):
         return SavedMessageEvent(name, data)

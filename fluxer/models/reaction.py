@@ -1,7 +1,4 @@
-"""Reaction helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Message reactions: `PartialEmoji`, `Reaction` and the raw reaction event payloads."""
 
 from __future__ import annotations
 
@@ -19,19 +16,21 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class PartialEmoji(_AssetBacked):
-    """Represents a partial emoji (used in reactions).
+    """An emoji as it appears in a reaction: a Unicode emoji or a custom one.
 
-    This can be either a custom emoji or a unicode emoji.
+    Unlike `Emoji`, this only carries what the reaction payload sends, so a custom
+    emoji may belong to a guild the bot isn't in. Two partial emojis are equal
+    when their IDs match or, for Unicode emojis, when their names match.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
-        id: Identity of the object used by this operation.
-        animated: Animated used by this operation.
-        unicode: Unicode used by this operation.
-        is_unicode_emoji: Whether this is a unicode emoji (vs custom emoji).
-        is_custom_emoji: Whether this is a custom emoji.
-        asset: The custom emoji image, or None for a Unicode emoji.
-        url: URL of the custom emoji image, or None for a Unicode emoji.
+        name: The emoji name. For a Unicode emoji this is the emoji character
+            itself; for a custom emoji it is the custom name. `None` if the
+            payload had no name.
+        id: The custom emoji's ID, or `None` for a Unicode emoji.
+        animated: Whether the custom emoji is animated. Always `False` for
+            Unicode emojis.
+        unicode: The emoji character for a Unicode emoji, or `None` for a
+            custom emoji.
     """
 
     name: str | None = None
@@ -44,14 +43,14 @@ class PartialEmoji(_AssetBacked):
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> PartialEmoji:
-        """Create a PartialEmoji from gateway data.
+        """Build a partial emoji from an emoji payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport used to build the custom emoji image URL.
+            data: The emoji payload (`id`, `name`, `animated`).
+            http: The HTTP client used to build custom emoji image URLs.
 
         Returns:
-            A parsed PartialEmoji instance.
+            The parsed partial emoji.
         """
         emoji_id = data.get("id")
         return cls(
@@ -64,22 +63,14 @@ class PartialEmoji(_AssetBacked):
 
     @property
     def asset(self) -> Asset | None:
-        """The custom emoji image, or None for a Unicode emoji.
-
-        Returns:
-            The image asset of a custom emoji.
-        """
+        """The custom emoji image as an `Asset`, or `None` for a Unicode emoji."""
         if self.id is None:
             return None
         return Asset._from_emoji(self._http, self.id, self.animated)
 
     @property
     def url(self) -> str | None:
-        """URL of the custom emoji image, or None for a Unicode emoji.
-
-        Returns:
-            The image URL of a custom emoji.
-        """
+        """The URL of the custom emoji image, or `None` for a Unicode emoji."""
         asset = self.asset
         return asset.url if asset else None
 
@@ -91,40 +82,29 @@ class PartialEmoji(_AssetBacked):
 
     @property
     def is_unicode_emoji(self) -> bool:
-        """Whether this is a unicode emoji (vs custom emoji).
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Whether this is a Unicode emoji (it has no ID)."""
         return self.id is None
 
     @property
     def is_custom_emoji(self) -> bool:
-        """Whether this is a custom emoji.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Whether this is a custom emoji (it has an ID)."""
         return self.id is not None
 
     def __str__(self) -> str:
-        """String representation of the emoji.
+        """Return the emoji as message text.
 
-        Returns:
-            The result of this operation.
+        A Unicode emoji returns its character; a custom emoji returns markup such
+        as ``<:name:123>``.
         """
         if self.is_unicode_emoji:
             return self.name or ""
         return f"<{'a' if self.animated else ''}:{self.name}:{self.id}>"
 
     def __eq__(self, other: object) -> bool:
-        """Compare this object with another value using its identity semantics.
+        """Return whether `other` is the same emoji (same ID, or same Unicode name).
 
         Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
+            other: The object to compare with.
         """
         if isinstance(other, PartialEmoji):
             return (
@@ -135,23 +115,21 @@ class PartialEmoji(_AssetBacked):
         return False
 
     def __hash__(self) -> int:
-        """Return the hash used for identity-based collection lookup.
-
-        Returns:
-            The result of this operation.
-        """
+        """Hash by ID, or by name for a Unicode emoji."""
         return hash(self.id) if self.id is not None else hash((None, self.name))
 
 
 @dataclass(slots=True)
 class Reaction:
-    """Represents a reaction to a message.
+    """One emoji's reactions on a message.
+
+    You get these from `Message.reactions`; don't create them yourself. Two
+    reactions are equal when their emojis are equal.
 
     Attributes:
-        emoji: The emoji used for this reaction
-        count: Number of times this reaction was made
-        me: Whether the current user reacted with this emoji
-        message: The message this reaction is on.
+        emoji: The emoji people reacted with.
+        count: How many users reacted with this emoji.
+        me: Whether the current user reacted with this emoji.
     """
 
     emoji: PartialEmoji
@@ -168,15 +146,15 @@ class Reaction:
         http: HTTPClient | None = None,
         message: Message | None = None,
     ) -> Reaction:
-        """Create a Reaction from API data.
+        """Build a reaction from a reaction payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
-            message: Message supplying content and channel/guild context.
+            data: The reaction payload (`emoji`, `count`, `me`).
+            http: The HTTP client to bind, or `None` for an unbound reaction.
+            message: The message the reaction is on.
 
         Returns:
-            A parsed Reaction instance.
+            The parsed reaction.
         """
         emoji = PartialEmoji.from_data(data["emoji"], http)
         return cls(
@@ -189,26 +167,23 @@ class Reaction:
 
     @property
     def message(self) -> Message | None:
-        """The message this reaction is on.
-
-        Returns:
-            The result of this operation.
-        """
+        """The message this reaction is on, or `None` if it wasn't attached."""
         return self._message
 
     async def remove(self, user: User | int | str) -> None:
-        """Remove this reaction from a specific user.
+        """Remove this emoji's reaction from one user.
+
+        Removing someone else's reaction only works in a guild channel and needs
+        `MANAGE_MESSAGES`.
 
         Args:
-            user: The user or user ID to remove the reaction from
+            user: The user, or user ID, whose reaction to remove.
 
         Raises:
-            Forbidden: You don't have permission to remove this reaction
-            NotFound: The message or reaction doesn't exist
-            HTTPException: Removing the reaction failed
-
-        Returns:
-            None.
+            RuntimeError: The reaction has no HTTP client or no message.
+            Forbidden: You don't have permission to remove the reaction.
+            NotFound: The message or reaction doesn't exist.
+            HTTPException: Removing the reaction failed.
         """
         if not self._http or not self._message:
             raise RuntimeError("Cannot remove reaction without HTTPClient and Message")
@@ -219,15 +194,16 @@ class Reaction:
         )
 
     async def clear(self) -> None:
-        """Remove all instances of this reaction from the message.
+        """Remove every user's reaction with this emoji from the message.
+
+        This only works in a guild channel and needs `MANAGE_MESSAGES`.
 
         Raises:
-            Forbidden: You don't have permission to clear reactions
-            NotFound: The message doesn't exist
-            HTTPException: Clearing reactions failed
-
-        Returns:
-            None.
+            RuntimeError: The reaction has no HTTP client or no message.
+            Forbidden: You don't have permission to clear reactions, or the
+                message is in a private channel.
+            NotFound: The message doesn't exist.
+            HTTPException: Clearing the reactions failed.
         """
         if not self._http or not self._message:
             raise RuntimeError("Cannot clear reaction without HTTPClient and Message")
@@ -237,49 +213,39 @@ class Reaction:
         )
 
     def __str__(self) -> str:
-        """Return the object's user-facing text representation.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return the reaction's emoji as message text."""
         return str(self.emoji)
 
     def __eq__(self, other: object) -> bool:
-        """Compare this object with another value using its identity semantics.
+        """Return whether `other` is a reaction with the same emoji.
 
         Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
+            other: The object to compare with.
         """
         if isinstance(other, Reaction):
             return self.emoji == other.emoji
         return False
 
     def __hash__(self) -> int:
-        """Return the hash used for identity-based collection lookup.
-
-        Returns:
-            The result of this operation.
-        """
+        """Hash by the reaction's emoji."""
         return hash(self.emoji)
 
 
 @dataclass(slots=True)
 class RawReactionActionEvent:
-    """Represents a raw reaction add/remove event from the gateway.
+    """The payload of `on_raw_reaction_add` and `on_raw_reaction_remove`.
 
-    This event is dispatched even when the message is not in the internal cache.
+    These events fire even when the message isn't in the message cache.
 
     Attributes:
-        message_id: Message identity supplied by the event or operation context.
-        channel_id: Channel identity retained from the payload or operation context.
-        guild_id: Guild identity retained from the payload or operation context.
-        user_id: Identity of the user used by this operation.
-        emoji: Emoji used by this operation.
-        event_type: Event type used by this operation.
-        member: The reacting member, when the event is in a guild and supplies one.
+        message_id: The ID of the message the reaction is on.
+        channel_id: The ID of the channel the message is in.
+        guild_id: The ID of the guild, or `None` in a private channel.
+        user_id: The ID of the user who added or removed the reaction.
+        emoji: The emoji of the reaction.
+        event_type: `"REACTION_ADD"` or `"REACTION_REMOVE"`.
+        member: The reacting member, when the event is in a guild and the
+            payload includes one; otherwise `None`.
     """
 
     message_id: int
@@ -294,15 +260,15 @@ class RawReactionActionEvent:
     def from_data(
         cls, data: dict[str, Any], event_type: str, http: HTTPClient | None = None
     ) -> RawReactionActionEvent:
-        """Create a RawReactionActionEvent from gateway data.
+        """Build the event from a reaction add or remove gateway payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            event_type: Event type used by this operation.
-            http: Transport used to build the emoji image URL.
+            data: The gateway event payload.
+            event_type: `"REACTION_ADD"` or `"REACTION_REMOVE"`.
+            http: The HTTP client used to build custom emoji image URLs.
 
         Returns:
-            A parsed RawReactionActionEvent instance.
+            The parsed event.
         """
         emoji = PartialEmoji.from_data(data["emoji"], http)
         guild_id = int(data["guild_id"]) if data.get("guild_id") else None
@@ -323,12 +289,12 @@ class RawReactionActionEvent:
 
 @dataclass(slots=True)
 class RawReactionClearEvent:
-    """Represents a raw reaction clear event (all reactions removed from a message).
+    """The payload of `on_raw_reaction_clear`: every reaction was removed.
 
     Attributes:
-        message_id: Message identity supplied by the event or operation context.
-        channel_id: Channel identity retained from the payload or operation context.
-        guild_id: Guild identity retained from the payload or operation context.
+        message_id: The ID of the message whose reactions were cleared.
+        channel_id: The ID of the channel the message is in.
+        guild_id: The ID of the guild, or `None` in a private channel.
     """
 
     message_id: int
@@ -337,13 +303,13 @@ class RawReactionClearEvent:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> RawReactionClearEvent:
-        """Create a RawReactionClearEvent from gateway data.
+        """Build the event from a reaction remove-all gateway payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The gateway event payload.
 
         Returns:
-            A parsed RawReactionClearEvent instance.
+            The parsed event.
         """
         return cls(
             message_id=int(data["message_id"]),
@@ -354,13 +320,13 @@ class RawReactionClearEvent:
 
 @dataclass(slots=True)
 class RawReactionClearEmojiEvent:
-    """Represents a raw reaction clear emoji event (all reactions of a specific emoji removed).
+    """The payload of `on_raw_reaction_clear_emoji`: one emoji's reactions were removed.
 
     Attributes:
-        message_id: Message identity supplied by the event or operation context.
-        channel_id: Channel identity retained from the payload or operation context.
-        guild_id: Guild identity retained from the payload or operation context.
-        emoji: Emoji used by this operation.
+        message_id: The ID of the message the reactions were removed from.
+        channel_id: The ID of the channel the message is in.
+        guild_id: The ID of the guild, or `None` in a private channel.
+        emoji: The emoji whose reactions were removed.
     """
 
     message_id: int
@@ -372,14 +338,14 @@ class RawReactionClearEmojiEvent:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> RawReactionClearEmojiEvent:
-        """Create a RawReactionClearEmojiEvent from gateway data.
+        """Build the event from a reaction remove-emoji gateway payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport used to build the emoji image URL.
+            data: The gateway event payload.
+            http: The HTTP client used to build custom emoji image URLs.
 
         Returns:
-            A parsed RawReactionClearEmojiEvent instance.
+            The parsed event.
         """
         emoji = PartialEmoji.from_data(data["emoji"], http)
         return cls(

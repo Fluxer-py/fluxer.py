@@ -1,6 +1,8 @@
-"""Channel helpers and public types for fluxer.py.
+"""The unified `Channel` model and `ChannelFollowerStats`.
 
-This module documents the existing implementation and its supported public surface.
+Fluxer has one channel object for every channel type, so `Channel` covers
+text, voice, category, announcement, forum, media and link channels,
+threads, DMs and group DMs.
 """
 
 from __future__ import annotations
@@ -9,8 +11,8 @@ from .._model_factory import _snapshot
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from collections.abc import AsyncIterator, Callable, Generator
-from typing import TYPE_CHECKING, Any
+from collections.abc import AsyncIterator, Callable, Generator, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 from .._types import UNSET, UnsetType
 from ..permissions import (
@@ -24,12 +26,33 @@ from ..permissions import (
 )
 from ..utils import process_embed_args
 from .member import GuildMember
-from .message import Message, PartialMessage
+from .message import Message, PartialMessage, ReferenceLike, _reference_payload
 from .role import Role
-from .thread import ThreadArchiveDuration, ThreadMember, ThreadMetadata
+from .forum import (
+    EmojiInput,
+    ForumPostData,
+    ForumTag,
+    ThreadWithMessage,
+    _emoji_fields,
+    _emoji_from_fields,
+)
+from .reaction import PartialEmoji
+from .thread import (
+    ThreadArchiveDuration,
+    ThreadMember,
+    ThreadMetadata,
+    ThreadSearchResult,
+)
 from .user import User
+from .webhook import Webhook
 
-from ..enums import THREAD_CHANNEL_TYPES, ChannelType
+from ..enums import (
+    THREAD_CHANNEL_TYPES,
+    ChannelType,
+    ForumLayoutType,
+    ForumOrderType,
+)
+from ..flags import ChannelFlags
 from ..invite import Invite
 from ..fluxer_models import (
     SearchAuthorType,
@@ -71,58 +94,123 @@ class _TypingContext:
 
 
 @dataclass(slots=True)
-class Channel:
-    """Represents a Fluxer channel (text, DM, voice, category, etc.).
+class ChannelFollowerStats:
+    """How many channels follow an announcement channel.
+
+    Returned by `Channel.follower_stats()`.
 
     Attributes:
-        id: The ID of the channel.
-        type: The type of the channel.
-        name: The name of the channel, present for a guild channel and for a group direct message.
-        guild_id: The ID of the guild, present only for a guild text, voice, category, or link channel.
-        position: The sort position, present only for a guild channel.
-        topic: The topic of the channel, present only for a guild text or voice channel.
-        nsfw: Whether the channel has its own age restriction, present only for a guild channel.
-        parent_id: The ID of the parent category, null when the channel sits at the top level.
-        url: The destination URL, present only for a guild link channel.
-        icon_hash: The icon hash, present only for a group direct message.
-        rtc_region: The ID of the selected RTC region, present only for a guild voice channel.
-        last_pin_timestamp: The time a message was most recently pinned, or null when nothing has ever been pinned.
-        content_warning_text: The content warning text stored on this channel, or null when the channel inherits.
-        bitrate: The voice bitrate in bits per second, present only for a guild voice channel.
-        user_limit: The configured member occupancy limit, present only for a guild voice channel.
-        voice_connection_limit: The number of simultaneous voice connections one user may hold, present only for a guild voice channel.
-        owner_id: The ID of the owner of a group direct message, or the creator of a thread.
-        last_message_id: The ID of the most recent message, null when the channel has none.
-        nsfw_override: Whether this channel overrides the inherited age restriction, or null when it inherits.
-        content_warning_level: The content warning level stored on this channel, present only for a guild channel.
-        rate_limit_per_user: The slowmode interval in seconds, for a guild text or voice channel or a thread.
-        permission_overwrites: The overwrites applied to this channel, present only for a guild channel.
-        nicks: The group direct message nicknames keyed by the decimal user ID (each 1-32 characters).
-        recipients: The other recipients of a direct message or group direct message (max 49).
-        flags: Channel flags; on a thread only ``PINNED`` is ever set.
-        thread_metadata: Archive and lock state, present only on a thread.
-        message_count: Messages in a thread, excluding a forum post's first message.
-        total_message_sent: Messages ever sent in a thread.
-        member_count: Thread members, capped at 50 by Fluxer.
-        applied_tags: Forum tag IDs applied to a forum or media post.
-        is_thread: Whether this channel is a thread.
-        archived: Whether this thread is archived.
-        locked: Whether this thread is locked.
-        parent: The cached parent channel or category.
-        me: The current user's thread membership, when known.
-        thread_members: Cached thread memberships, populated by member events.
-        slowmode_delay: Alias of ``rate_limit_per_user``.
-        owner: The cached guild member who created this thread.
-        threads: The cached threads whose parent is this channel.
-        starter_message: The cached message this thread was started from.
-        guild: Guild.
-        mention: Mention.
-        created_at: Return the UTC creation time encoded in this object's snowflake.
-        is_text_channel: Whether this is a guild text channel.
-        is_voice_channel: Whether this is a voice channel.
-        is_dm: Whether this is a DM channel.
-        is_category: Whether this is a category channel.
-        overwrites: Immutable typed permission overwrite records.
+        channel_count: The number of channels that follow it.
+        guild_count: The number of guilds those channels are in.
+    """
+
+    channel_count: int
+    guild_count: int
+
+
+def _sort_order(value: Any) -> ForumOrderType | int | None:
+    if value is None:
+        return None
+    try:
+        return ForumOrderType(value)
+    except ValueError:
+        return int(value)
+
+
+def _tag_id(tag: ForumTag | int) -> str:
+    return str(tag.id if isinstance(tag, ForumTag) else int(tag))
+
+
+@dataclass(slots=True)
+class Channel:
+    """A Fluxer channel of any type.
+
+    Fluxer uses one channel object for every type: guild text, voice,
+    category, announcement, forum, media and link channels, threads, DMs and
+    group DMs. `TextChannel`, `VoiceChannel`, `Thread`, `ForumChannel` and the
+    other familiar names are aliases of this class. Check `type` (or
+    `is_thread`, `is_forum`, `is_dm`, ...) to tell them apart. Fields that
+    don't apply to a channel's type keep their default (`None`, `0`, `False`
+    or empty).
+
+    You get channels from `Guild.channels`, `Client.get_channel()`,
+    `Message.channel` and similar; don't create them yourself. Channels
+    compare equal and hash by ID.
+
+    Attributes:
+        id: The channel ID.
+        type: The channel type as an integer; compare it with
+            [ChannelType][fluxer.ChannelType].
+        name: The channel name. `None` for DMs and for group DMs without a
+            name.
+        guild_id: The ID of the guild the channel is in, or `None` for DMs
+            and group DMs.
+        position: The sort position. Guild channels other than threads only.
+        topic: The channel topic, or `None`. For forum and media channels
+            this is the posting guidelines.
+        nsfw: Whether the channel is age-restricted, or a group DM is marked
+            for mature content.
+        parent_id: The ID of the parent category, or of the parent channel
+            for a thread. `None` for a top-level channel.
+        url: The destination URL. Link channels only.
+        icon_hash: The icon hash. Group DMs only.
+        rtc_region: The voice region ID, or `None` for automatic. Voice
+            channels only.
+        last_pin_timestamp: When a message was last pinned, as an ISO 8601
+            string, or `None` if nothing was ever pinned.
+        content_warning_text: The content warning text set on this channel,
+            or `None` when it inherits.
+        bitrate: The bitrate in bits per second. Voice channels only.
+        user_limit: The most members allowed in the channel at once, `0` for
+            no limit. Voice channels only.
+        voice_connection_limit: The most voice connections one user can have
+            at once. Voice channels only.
+        owner_id: The ID of the group DM owner or the thread creator. `None`
+            for other types.
+        last_message_id: The ID of the most recent message, or `None` when
+            there is none or it isn't known.
+        nsfw_override: Whether this channel overrides the inherited age
+            restriction, or `None` when it inherits.
+        content_warning_level: The content warning level set on this
+            channel.
+        rate_limit_per_user: The slowmode delay in seconds, `0` for none.
+            `slowmode_delay` is an alias.
+        permission_overwrites: The raw permission overwrite payloads. Guild
+            channels other than threads only. `overwrites` gives typed
+            records.
+        nicks: Group DM nicknames keyed by user ID string (1 to 32
+            characters each). Group DMs only.
+        recipients: The other recipients of a DM or group DM.
+        flags: The channel flags. Used by forum and media channels and
+            threads; on a thread only `pinned` is ever set.
+        thread_metadata: The archive and lock state. Threads only.
+        message_count: The number of messages in a thread, not counting a
+            forum post's first message. Threads only.
+        total_message_sent: The number of messages ever sent in a thread.
+            Threads only.
+        member_count: The number of thread members, counted up to 50.
+            Threads only.
+        applied_tags: The IDs of the forum tags on a forum or media post (at
+            most 5).
+        member_ids_preview: The IDs of the latest members to join a forum
+            post, newest first (at most 8).
+        available_tags: The tags posts can use (at most 20). Forum and media
+            channels only.
+        default_reaction_emoji: The reaction clients show on each post, or
+            `None`. Forum and media channels only.
+        default_sort_order: The default post sort order, or `None`. Forum
+            and media channels only.
+        default_forum_layout: The default post layout as an integer. Forum
+            channels only; `default_layout` gives the enum.
+        default_tag_setting: The default tag matching of a post search,
+            ``"match_some"`` or ``"match_all"``. Forum and media channels
+            only.
+        default_auto_archive_duration: The stored default thread archive
+            duration in minutes, or `None`. Fluxer does not apply it to new
+            threads.
+        default_thread_rate_limit_per_user: The slowmode delay in seconds
+            that new threads get, or `None`. `default_thread_slowmode_delay`
+            gives it with `0` for unset.
     """
 
     id: int
@@ -152,12 +240,20 @@ class Channel:
     )
     nicks: dict[str, str] = field(default_factory=dict)
     recipients: list[User] = field(default_factory=list)
-    flags: int = 0
+    flags: ChannelFlags = field(default_factory=ChannelFlags)
     thread_metadata: ThreadMetadata | None = None
     message_count: int | None = None
     total_message_sent: int | None = None
     member_count: int | None = None
     applied_tags: list[int] = field(default_factory=list)
+    member_ids_preview: list[int] = field(default_factory=list)
+    available_tags: list[ForumTag] = field(default_factory=list)
+    default_reaction_emoji: PartialEmoji | None = None
+    default_sort_order: ForumOrderType | int | None = None
+    default_forum_layout: int | None = None
+    default_tag_setting: str | None = None
+    default_auto_archive_duration: int | None = None
+    default_thread_rate_limit_per_user: int | None = None
 
     _state: ConnectionState | None = field(default=None, repr=False, compare=False)
     _http: HTTPClient | None = field(default=None, repr=False)
@@ -167,16 +263,20 @@ class Channel:
         default_factory=dict, repr=False, compare=False
     )
 
+    def __post_init__(self) -> None:
+        """Wrap an integer `flags` value in `ChannelFlags`."""
+        self.flags = ChannelFlags(self.flags)
+
     @classmethod
     def from_data(cls, data: dict[str, Any], http: HTTPClient | None = None) -> Channel:
-        """Build a Channel from its decoded payload.
+        """Build a channel from a Fluxer channel payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The channel payload.
+            http: The HTTP client used for API calls on the channel, or `None`.
 
         Returns:
-            A parsed Channel instance.
+            The parsed channel.
         """
         return cls(
             id=int(data["id"]),
@@ -212,7 +312,7 @@ class Channel:
             recipients=[
                 User.from_data(user, http) for user in data.get("recipients", [])
             ],
-            flags=int(data.get("flags", 0) or 0),
+            flags=ChannelFlags(int(data.get("flags", 0) or 0)),
             thread_metadata=ThreadMetadata.from_data(data["thread_metadata"])
             if isinstance(data.get("thread_metadata"), dict)
             else None,
@@ -220,16 +320,31 @@ class Channel:
             total_message_sent=data.get("total_message_sent"),
             member_count=data.get("member_count"),
             applied_tags=[int(tag) for tag in data.get("applied_tags", [])],
+            member_ids_preview=[
+                int(item) for item in data.get("member_ids_preview", [])
+            ],
+            available_tags=[
+                ForumTag.from_data(tag, http) for tag in data.get("available_tags", [])
+            ],
+            default_reaction_emoji=_emoji_from_fields(
+                data.get("default_reaction_emoji") or {}, http
+            ),
+            default_sort_order=_sort_order(data.get("default_sort_order")),
+            default_forum_layout=data.get("default_forum_layout"),
+            default_tag_setting=data.get("default_tag_setting"),
+            default_auto_archive_duration=data.get("default_auto_archive_duration"),
+            default_thread_rate_limit_per_user=data.get(
+                "default_thread_rate_limit_per_user"
+            ),
             _http=http,
             _state=getattr(http, "_state", None),
         )
 
     @property
     def guild(self) -> Guild | None:
-        """Guild.
+        """The guild this channel is in.
 
-        Returns:
-            The result of this operation.
+        `None` for DMs and group DMs, or when the guild isn't cached.
         """
         if self._guild is not None:
             return self._guild
@@ -241,91 +356,118 @@ class Channel:
 
     @property
     def mention(self) -> str:
-        """Mention.
-
-        Returns:
-            The result of this operation.
-        """
+        """The string that mentions this channel, such as ``<#123>``."""
         return f"<#{self.id}>"
 
     @property
     def created_at(self) -> datetime:
-        """Return the UTC creation time encoded in this object's snowflake.
-
-        Returns:
-            The result of this operation.
-        """
+        """When the channel was created, in UTC, derived from its ID."""
         return snowflake_to_datetime(self.id)
 
     @property
     def is_text_channel(self) -> bool:
-        """Whether this is a guild text channel.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Whether this is a guild text channel."""
         return self.type == ChannelType.GUILD_TEXT
 
     @property
     def is_voice_channel(self) -> bool:
-        """Whether this is a voice channel.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Whether this is a guild voice channel."""
         return self.type == ChannelType.GUILD_VOICE
 
     @property
     def is_dm(self) -> bool:
-        """Whether this is a DM channel.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Whether this is a one-to-one DM channel. Group DMs don't count."""
         return self.type == ChannelType.DM
 
     @property
     def is_category(self) -> bool:
-        """Whether this is a category channel.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Whether this is a category."""
         return self.type == ChannelType.GUILD_CATEGORY
 
     @property
-    def is_thread(self) -> bool:
-        """Whether this channel is an announcement, public, or private thread.
+    def is_forum(self) -> bool:
+        """Whether this is a forum or media channel."""
+        return self.type in (ChannelType.GUILD_FORUM, ChannelType.GUILD_MEDIA)
+
+    def is_media(self) -> bool:
+        """Return whether this is a media channel.
+
+        A media channel is a forum whose posts focus on media and that can hide
+        download options.
 
         Returns:
-            Whether the channel type is a thread type.
+            `True` if the channel type is `GUILD_MEDIA`.
         """
+        return self.type == ChannelType.GUILD_MEDIA
+
+    @property
+    def is_announcement(self) -> bool:
+        """Whether this is an announcement channel, which other channels can follow."""
+        return self.type == ChannelType.GUILD_ANNOUNCEMENT
+
+    def is_news(self) -> bool:
+        """Return whether this is an announcement channel.
+
+        The equivalent name for `is_announcement`.
+
+        Returns:
+            The same value as `is_announcement`.
+        """
+        return self.is_announcement
+
+    @property
+    def default_layout(self) -> ForumLayoutType:
+        """The default post layout of a forum channel.
+
+        `ForumLayoutType.not_set` when none is stored, the value is unknown, or
+        the channel isn't a forum.
+        """
+        try:
+            return ForumLayoutType(self.default_forum_layout or 0)
+        except ValueError:
+            return ForumLayoutType.not_set
+
+    @property
+    def default_thread_slowmode_delay(self) -> int:
+        """The slowmode delay in seconds that new threads in this channel get.
+
+        `0` when unset.
+        """
+        return self.default_thread_rate_limit_per_user or 0
+
+    def get_tag(self, tag_id: int, /) -> ForumTag | None:
+        """Get one of this forum's available tags by ID.
+
+        Forum and media channels only; other channels have no tags.
+
+        Args:
+            tag_id: The tag ID.
+
+        Returns:
+            The tag, or `None` when the channel has no tag with that ID.
+        """
+        return next((tag for tag in self.available_tags if tag.id == tag_id), None)
+
+    @property
+    def is_thread(self) -> bool:
+        """Whether this is a thread (announcement, public or private)."""
         return self.type in THREAD_CHANNEL_TYPES
 
     @property
     def archived(self) -> bool:
-        """Whether this thread is archived; always False for other channels.
-
-        Returns:
-            The archive flag from the thread metadata.
-        """
+        """Whether this thread is archived. Always `False` for other channels."""
         return self.thread_metadata is not None and self.thread_metadata.archived
 
     @property
     def locked(self) -> bool:
-        """Whether this thread is locked; always False for other channels.
-
-        Returns:
-            The lock flag from the thread metadata.
-        """
+        """Whether this thread is locked. Always `False` for other channels."""
         return self.thread_metadata is not None and self.thread_metadata.locked
 
     @property
     def parent(self) -> Channel | None:
         """The cached parent: a thread's channel, or a channel's category.
 
-        Returns:
-            The parent channel, or None when there is none or it is not cached.
+        `None` when there is no parent or it isn't cached.
         """
         if self.parent_id is None or self._state is None:
             return None
@@ -335,29 +477,25 @@ class Channel:
     def me(self) -> ThreadMember | None:
         """The current user's membership in this thread.
 
-        Returns:
-            The membership, or None when the user is not a member or it is unknown.
+        `None` when you aren't a member, it isn't known, or this isn't a thread.
         """
         return self._me
 
     @property
     def thread_members(self) -> list[ThreadMember]:
-        """Thread memberships cached from Thread Members Update events.
+        """The cached members of this thread.
 
-        Fluxer sends no full thread roster on connect, so this list holds only the
-        members seen joining since the thread was cached.
-
-        Returns:
-            The cached memberships.
+        Fluxer sends no full thread roster on connect, so this only holds
+        members seen in Thread Members Update events since the thread was
+        cached. Use `fetch_members()` for the full list.
         """
         return list(self._thread_members.values())
 
     @property
     def slowmode_delay(self) -> int:
-        """Seconds a member must wait between messages; alias of ``rate_limit_per_user``.
+        """How many seconds a member must wait between messages.
 
-        Returns:
-            The slowmode interval in seconds, 0 when slowmode is off.
+        `0` when slowmode is off. Alias of `rate_limit_per_user`.
         """
         return self.rate_limit_per_user
 
@@ -365,8 +503,7 @@ class Channel:
     def owner(self) -> GuildMember | None:
         """The cached guild member who created this thread.
 
-        Returns:
-            The member, or None for a non-thread channel or an uncached member.
+        `None` for non-thread channels or when the member isn't cached.
         """
         if not self.is_thread or self.owner_id is None:
             return None
@@ -375,10 +512,9 @@ class Channel:
 
     @property
     def threads(self) -> list[Channel]:
-        """The cached threads whose parent is this channel.
+        """The cached active threads whose parent is this channel.
 
-        Returns:
-            The cached threads; archived threads leave the cache.
+        Archived threads leave the cache; use `archived_threads()` for those.
         """
         guild = self.guild
         if guild is None:
@@ -386,13 +522,13 @@ class Channel:
         return [t for t in guild._threads.values() if t.parent_id == self.id]
 
     def get_thread(self, thread_id: int, /) -> Channel | None:
-        """Look up a cached thread of this channel.
+        """Get a cached thread of this channel by ID.
 
         Args:
             thread_id: The thread ID.
 
         Returns:
-            The thread, or None when it is not cached or has another parent.
+            The thread, or `None` when it isn't cached or has another parent.
         """
         guild = self.guild
         thread = guild.get_thread(thread_id) if guild is not None else None
@@ -404,10 +540,8 @@ class Channel:
     def starter_message(self) -> Message | None:
         """The cached message this thread was started from.
 
-        A thread started from a message shares that message's ID.
-
-        Returns:
-            The message, or None when it is not cached.
+        A thread started from a message shares that message's ID. `None` when
+        the message isn't cached or this isn't a thread.
         """
         if not self.is_thread or self._state is None:
             return None
@@ -415,10 +549,9 @@ class Channel:
 
     @property
     def overwrites(self) -> list[ChannelPermissionOverwrite]:
-        """Return immutable typed permission overwrites for this channel.
+        """The channel's permission overwrites as typed, read-only records.
 
-        Returns:
-            The channel's overwrite records in payload order.
+        In payload order. Empty for threads, DMs and group DMs.
         """
         return [
             ChannelPermissionOverwrite.from_data(overwrite)
@@ -486,19 +619,26 @@ class Channel:
         *,
         type: PermissionOverwriteType | int | None = None,
     ) -> PermissionOverwrite:
-        """Return the overwrite stored for one role or member.
+        """Get the permission overwrite stored for one role or member.
+
+        Reads the cached `permission_overwrites`; no request is made. Guild
+        channels only.
 
         Args:
-            target: Role, member, user, or explicitly typed target ID.
-            type: Target kind required for a bare integer ID.
+            target: The role, member or user, or a bare ID together with `type`.
+            type: Whether a bare ID is a role or a member. Required for a bare
+                ID, optional otherwise.
 
         Returns:
-            A mutable copy of the stored overwrite, or an empty overwrite.
+            An editable copy of the stored overwrite, or an empty overwrite when
+            the target has none.
 
         Raises:
-            TypeError: The channel or target kind cannot hold an overwrite.
-            RuntimeError: The channel is missing guild context.
-            ValueError: The target type conflicts or belongs to another guild.
+            TypeError: This isn't a guild channel, or the target can't hold an
+                overwrite.
+            RuntimeError: The channel's guild isn't available.
+            ValueError: `type` conflicts with the target, or the target belongs
+                to another guild.
         """
         target_id, target_type = self._resolve_overwrite_target(target, type)
         for overwrite in self.overwrites:
@@ -507,22 +647,29 @@ class Channel:
         return PermissionOverwrite()
 
     def permissions_for(self, member_or_user: GuildMember | User) -> Permissions:
-        """Calculate effective channel permissions from the bound guild cache.
+        """Compute a member's effective permissions in this channel.
+
+        Uses the cached guild owner, roles and this channel's overwrites; no
+        request is made. The guild owner gets every permission.
 
         Args:
-            member_or_user: Guild membership or user to resolve in the guild cache.
+            member_or_user: The member, or a user to look up in the guild's
+                member cache.
 
         Returns:
-            The effective 64-bit permission mask, or an empty mask for a user
-            established as a nonmember by a complete member cache.
+            The effective permissions. Empty for a member of another guild, or a
+            user the complete member cache shows isn't a member.
 
         Raises:
-            TypeError: The channel is private or the argument is unsupported.
-            RuntimeError: Required membership, ownership, roles, or channel context is incomplete.
+            TypeError: This isn't a guild channel, or the argument isn't a member
+                or user.
+            RuntimeError: Something needed isn't cached: the user's membership
+                (with an incomplete member cache), the guild owner, one of the
+                member's roles, or a thread's parent channel.
 
         Note:
-            Threads have no overwrites of their own; Fluxer resolves them with
-            their parent channel's permissions, so this delegates to ``parent``.
+            Threads have no overwrites of their own. Fluxer resolves them with
+            their parent channel's permissions, so this delegates to `parent`.
         """
         if self.is_thread:
             parent = self.parent
@@ -579,18 +726,31 @@ class Channel:
         type: PermissionOverwriteType | int | None = None,
         **permissions: bool | None,
     ) -> None:
-        """Create, replace, or delete one guild-channel overwrite.
+        """Create, replace or delete the permission overwrite for one role or member.
+
+        Pass either `overwrite` or permission keywords, not both. Guild channels
+        other than threads only. You need the `MANAGE_ROLES` permission in the
+        channel, and unless you have `ADMINISTRATOR` you can only allow (or stop
+        denying) permissions you have yourself. `permission_overwrites` is
+        updated in place on success.
 
         Args:
-            target: Role, member, user, or explicitly typed target ID.
-            overwrite: Complete overwrite to write, or ``None`` to delete it.
-            type: Target kind required for a bare integer ID.
-            **permissions: Tri-state permission values used to build an overwrite.
+            target: The role, member or user, or a bare ID together with `type`.
+            overwrite: The complete overwrite to store, or `None` to delete the
+                target's overwrite.
+            type: Whether a bare ID is a role or a member. Required for a bare
+                ID, optional otherwise.
+            **permissions: Permission names set to `True` (allow), `False`
+                (deny) or `None` (inherit), used to build the overwrite, e.g.
+                `send_messages=False`.
 
         Raises:
-            TypeError: Inputs are missing, mixed, or have unsupported types.
-            RuntimeError: The channel lacks guild or HTTP context.
-            ValueError: A permission or target value is invalid.
+            TypeError: Both or neither of `overwrite` and permission keywords
+                were given, or an argument has the wrong type.
+            RuntimeError: The channel has no guild or HTTP client.
+            ValueError: A permission name or the target is invalid.
+            Forbidden: You lack the permission to edit overwrites here.
+            HTTPException: Editing the overwrite failed.
         """
         target_id, target_type = self._resolve_overwrite_target(target, type)
         if not isinstance(overwrite, UnsetType) and permissions:
@@ -650,37 +810,48 @@ class Channel:
         message_reference: dict[str, Any] | None = None,
         allowed_mentions: Any | None = None,
         mention_author: bool | None = None,
+        reference: ReferenceLike | None = None,
         **kwargs: Any,
     ) -> Message:
         """Send a message to this channel.
 
+        Works in any channel you can send messages in: text, voice, announcement
+        channels, threads, DMs and group DMs. Use `create_post()` in forum and
+        media channels.
+
         Args:
-            content: Text content of the message.
-            embed: A single embed to include.
-            embeds: Multiple embeds to include.
-            file: A single File object to attach.
-            files: Multiple File objects to attach.
-            message_reference: Reference to another message for replies.
-            allowed_mentions: An ``AllowedMentions`` merged over the client's
-                ``allowed_mentions``, or a raw allowed mentions dict.
-            mention_author: Whether a reply notifies the replied-to author;
-                overrides ``replied_user``.
-            **kwargs: Additional options forwarded to the underlying operation.
+            content: The message text.
+            embed: A single embed. Can't be combined with `embeds`.
+            embeds: A list of embeds.
+            file: A single file to attach. When given, `files` is ignored.
+            files: A list of files to attach.
+            message_reference: A raw message reference dict. Prefer `reference`.
+            allowed_mentions: An [AllowedMentions][fluxer.AllowedMentions] merged
+                over the client's default, or a raw allowed mentions dict.
+            mention_author: Whether a reply mentions the author of the message
+                it replies to. Overrides `replied_user` of `allowed_mentions`.
+            reference: A [Message][fluxer.Message], `PartialMessage` or
+                [MessageReference][fluxer.MessageReference] to reply to, or to
+                forward when its type is `MessageReferenceType.forward`.
+            **kwargs: Other message fields: `flags`, `nonce`, `sticker_ids`,
+                `tts` and `favorite_meme_id`.
 
         Returns:
-            The created Message object.
+            The message that was sent.
 
-        Examples:
-            # Send a file from path
-            from ..file import File
-            await channel.send("Hello!", file=File("image.png"))
+        Raises:
+            TypeError: Both `reference` and `message_reference` were given, or
+                `reference` has an unsupported type.
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't send messages in this channel.
+            HTTPException: Sending the message failed.
 
-            # Send multiple files
-            await channel.send("Files:", files=[File("a.txt"), File("b.txt")])
-
-            # Send file with embed
-            embed = Embed(title="Title")
-            await channel.send(embed=embed, file=File("data.json"))
+        Example:
+            ```python
+            await channel.send("Hello!", file=fluxer.File("image.png"))
+            await channel.send("Files:", files=[fluxer.File("a.txt"), fluxer.File("b.txt")])
+            await channel.send(embed=fluxer.Embed(title="Title"))
+            ```
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -688,6 +859,10 @@ class Channel:
         # Auto-convert single embed to embeds list
         combined_kwargs = {"embed": embed, "embeds": embeds, **kwargs}
         combined_kwargs = process_embed_args(combined_kwargs)
+        if reference is not None:
+            if message_reference is not None:
+                raise TypeError("pass either reference or message_reference, not both")
+            message_reference = _reference_payload(reference)
 
         # Handle file/files parameter - convert File objects to dict format
         file_list: list[dict[str, Any]] | None = None
@@ -711,13 +886,20 @@ class Channel:
         return msg
 
     async def fetch_message(self, message_id: int | str) -> Message:
-        """Fetch a message from this channel by ID.
+        """Fetch one message from this channel by ID.
 
         Args:
-            message_id: The message ID to fetch.
+            message_id: The message ID.
 
         Returns:
-            The fetched Message object.
+            The message.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't read messages in this channel.
+            NotFound: The message doesn't exist or is older than your history
+                cutoff.
+            HTTPException: Fetching the message failed.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -729,13 +911,19 @@ class Channel:
         return msg
 
     async def fetch_messages(self, limit: int = 50) -> list[Message]:
-        """Fetch recent messages from this channel.
+        """Fetch the most recent messages in this channel, newest first.
 
         Args:
-            limit: The maximum number of messages to fetch (default 50).
+            limit: How many messages to fetch (1 to 100).
 
         Returns:
-            A list of Message objects.
+            The messages.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't read messages in this channel.
+            HTTPException: Fetching the messages failed, for example in a forum
+                or media channel.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -748,13 +936,16 @@ class Channel:
         return msgs
 
     def get_partial_message(self, message_id: int | str) -> PartialMessage:
-        """Return a lightweight message handle for this channel.
+        """Create a `PartialMessage` for a message in this channel.
+
+        No request is made. Useful to reply to, react to, edit or delete a
+        message when you only know its ID.
 
         Args:
-            message_id: Identity of the message used by this operation.
+            message_id: The message ID.
 
         Returns:
-            The requested partial message.
+            The partial message.
         """
         return PartialMessage(
             channel_id=self.id,
@@ -772,16 +963,29 @@ class Channel:
         after: int | str | None = None,
         around: int | str | None = None,
     ) -> AsyncIterator[Message]:
-        """Iterate over recent messages in this channel.
+        """Iterate over one page of this channel's messages, newest first.
+
+        Pass at most one of `before`, `after` and `around`.
 
         Args:
-            limit: Maximum entries in the requested page; the route's documented bounds apply.
-            before: Exclusive upper cursor for this operation's page.
-            after: Exclusive lower message-ID cursor for the requested page.
-            around: Message ID around which to centre the requested history page.
+            limit: How many messages to fetch (1 to 100).
+            before: Only fetch messages before this message ID.
+            after: Only fetch messages after this message ID.
+            around: Fetch messages around this message ID. Fluxer ignores
+                `before` and `after` when this is set.
 
         Yields:
-            Each message from the requested page, bound to known channel and guild context.
+            Each message in the page.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't read messages in this channel.
+            HTTPException: Fetching the messages failed.
+
+        Note:
+            Unlike the equivalent `history()`, this makes a single request and
+            does not page past `limit`, so `limit` can't exceed 100 or be
+            `None`.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -808,17 +1012,27 @@ class Channel:
         after: int | str | None = None,
         around: int | str | None = None,
     ) -> list[Message]:
-        """Delete recent messages selected by an optional predicate.
+        """Delete recent messages, optionally only those passing `check`.
+
+        Fetches one page with `history()`, then deletes the selected messages
+        with a single bulk delete. Guild channels only; you need the
+        `MANAGE_MESSAGES` permission.
 
         Args:
-            limit: Maximum entries in the requested page; the route's documented bounds apply.
-            check: Condition used to select a message or accept an event.
-            before: Exclusive upper cursor for this operation's page.
-            after: Exclusive lower message-ID cursor for the requested page.
-            around: Message ID around which to centre the requested history page.
+            limit: How many recent messages to look at (1 to 100).
+            check: A function called with each message; only messages for which
+                it returns `True` are deleted. `None` deletes every message.
+            before: Only look at messages before this message ID.
+            after: Only look at messages after this message ID.
+            around: Look at messages around this message ID.
 
         Returns:
-            The result of this operation.
+            The messages that were deleted.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to delete messages here.
+            HTTPException: Fetching or deleting the messages failed.
         """
         deleted: list[Message] = []
         async for message in self.history(
@@ -844,14 +1058,21 @@ class Channel:
         limit: int | None = None,
         before: str | None = None,
     ) -> list[Message]:
-        """Fetch one page of pinned messages from this channel.
+        """Fetch one page of this channel's pinned messages, newest pin first.
 
         Args:
-            limit: Page size accepted by the pins endpoint.
-            before: ISO8601 pin timestamp bounding this page.
+            limit: How many pins to return (1 to 50, default 50).
+            before: Only return messages pinned before this time, as an ISO 8601
+                string.
 
         Returns:
-            A list of pinned Message objects.
+            The pinned messages.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't read messages in this channel.
+            HTTPException: Fetching the pins failed, for example in a forum or
+                media channel.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -867,10 +1088,11 @@ class Channel:
         return msgs
 
     async def ack_pins(self) -> None:
-        """Acknowledge this channel's current pin state.
+        """Mark this channel's pins as seen by the current account.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            HTTPException: Acknowledging the pins failed.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -880,10 +1102,18 @@ class Channel:
             await self._http.acknowledge_pins(self.id)
 
     async def invites(self) -> list[Invite]:
-        """Fetch invites for this channel.
+        """Fetch this channel's invites, newest first.
+
+        In a guild channel you need the `MANAGE_CHANNELS` permission; in a group
+        DM you must own it.
 
         Returns:
-            The result of this operation.
+            The channel's invites.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to list invites here.
+            HTTPException: Fetching the invites failed.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -891,13 +1121,24 @@ class Channel:
         return [Invite.from_data(item, self._http) for item in data]
 
     async def create_invite(self, **kwargs: Any) -> Invite:
-        """Create an invite for this channel.
+        """Create an invite to this channel.
+
+        In a guild channel you need the `CREATE_INSTANT_INVITE` permission; in a
+        group DM you must be a recipient. Unless `unique` is set, Fluxer may
+        return an existing invite with the same settings.
 
         Args:
-            **kwargs: Additional options forwarded to the underlying operation.
+            **kwargs: Invite settings sent as the JSON body: `max_uses` (0 to
+                100, 0 for unlimited), `max_age` (lifetime in seconds, 0 to
+                604800, 0 for never), `unique` and `temporary`.
 
         Returns:
-            The result of this operation.
+            The invite.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to create invites here.
+            HTTPException: Creating the invite failed.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -905,13 +1146,19 @@ class Channel:
         return Invite.from_data(data, self._http)
 
     async def delete_messages(self, message_ids: list[int | str]) -> None:
-        """Bulk delete messages in this channel.
+        """Delete up to 100 messages in this channel in one request.
+
+        Guild channels only. You need the `MANAGE_MESSAGES` permission. Messages
+        of any age can be deleted, and IDs that match nothing are skipped.
 
         Args:
-            message_ids: A list of message IDs to delete.
+            message_ids: The IDs of the messages to delete (1 to 100).
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to delete messages here.
+            HTTPException: Deleting failed, for example because the list is empty
+                or this is a DM.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -919,10 +1166,15 @@ class Channel:
         await self._http.delete_messages(self.id, message_ids)
 
     async def trigger_typing(self) -> None:
-        """Trigger a typing indicator in this channel.
+        """Show the typing indicator in this channel once.
 
-        Returns:
-            None.
+        In a guild channel you need `SEND_MESSAGES`, or
+        `SEND_MESSAGES_IN_THREADS` in a thread.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't send messages in this channel.
+            HTTPException: The request failed.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -930,10 +1182,17 @@ class Channel:
         return await self._http.trigger_typing(self.id)
 
     def typing(self) -> _TypingContext:
-        """Return a typing indicator helper for this channel.
+        """Return a helper that shows the typing indicator.
+
+        Use it as ``async with channel.typing():`` or ``await channel.typing()``.
+        Either form sends one typing request when entered or awaited.
 
         Returns:
-            The result of this operation.
+            The typing helper.
+
+        Note:
+            Unlike the equivalent, the indicator is not refreshed while the
+            `async with` block runs, so it can disappear during long work.
         """
         return _TypingContext(self)
 
@@ -972,43 +1231,59 @@ class Channel:
         sort_by: SearchSortBy | None = None,
         sort_order: SearchSortOrder | None = None,
     ) -> SearchResponse:
-        """Search messages in this channel using Fluxer's current scope.
+        """Search the indexed messages of this channel.
+
+        In a guild channel you need `VIEW_CHANNEL`; without
+        `READ_MESSAGE_HISTORY` you only get messages after the guild's history
+        cutoff. All filters are optional; list filters marked "all" must all
+        match, the others match any value.
 
         Args:
-            hits_per_page: Maximum search hits requested in one result page.
-            page: Page number passed to the search operation.
-            cursor: Opaque search continuation values from the preceding result.
-            min_id: Lower message-ID bound for search results.
-            max_id: Upper message-ID bound for search results.
-            content: Text content sent in the message.
-            contents: Contents used by this operation.
-            exact_phrases: Exact phrases used by this operation.
-            exclude_channel_id: Identity of the exclude channel used by this operation.
-            author_id: Identity of the author used by this operation.
-            exclude_author_id: Identity of the exclude author used by this operation.
-            author_type: Author type used by this operation.
-            exclude_author_type: Author type values excluded from search results.
-            mentions: Mentions used by this operation.
-            exclude_mentions: Mentions values excluded from search results.
-            mention_everyone: Mention everyone used by this operation.
-            pinned: Pinned used by this operation.
-            has: Has used by this operation.
-            exclude_has: Has values excluded from search results.
-            embed_type: Embed type used by this operation.
-            exclude_embed_type: Embed type values excluded from search results.
-            embed_provider: Embed provider used by this operation.
-            exclude_embed_provider: Embed provider values excluded from search results.
-            link_hostname: Link hostname used by this operation.
-            exclude_link_hostname: Link hostname values excluded from search results.
-            attachment_filename: Attachment filename used by this operation.
-            exclude_attachment_filename: Attachment filename values excluded from search results.
-            attachment_extension: Attachment extension used by this operation.
-            exclude_attachment_extension: Attachment extension values excluded from search results.
-            sort_by: Sort by used by this operation.
-            sort_order: Sort order used by this operation.
+            hits_per_page: The number of messages per page (1 to 25, default
+                25).
+            page: The page number (1 to 400, default 1).
+            cursor: Not used for paging by Fluxer; leave it out.
+            min_id: Only match messages with an ID above this (exclusive).
+            max_id: Only match messages with an ID below this (exclusive).
+            content: The free-text query (1 to 1024 characters).
+            contents: Alternative free-text queries (at most 100).
+            exact_phrases: Phrases that must all appear (at most 10).
+            exclude_channel_id: Channel IDs to skip (at most 500).
+            author_id: Author user IDs to match (at most 100).
+            exclude_author_id: Author user IDs to skip (at most 100).
+            author_type: Author types to match: ``"user"``, ``"bot"`` or
+                ``"webhook"``.
+            exclude_author_type: Author types to skip.
+            mentions: User IDs that must all be mentioned (at most 100).
+            exclude_mentions: User IDs whose mention excludes a message.
+            mention_everyone: Only match messages with (or without) an everyone
+                mention.
+            pinned: Only match pinned (or unpinned) messages.
+            has: Content types that must all be present, such as ``"image"``,
+                ``"file"``, ``"embed"`` or ``"link"``.
+            exclude_has: Content types that must not be present.
+            embed_type: Embed types that must all be present.
+            exclude_embed_type: Embed types to skip.
+            embed_provider: Embed provider names that must all be present.
+            exclude_embed_provider: Embed provider names to skip.
+            link_hostname: Link hostnames that must all be present.
+            exclude_link_hostname: Link hostnames to skip.
+            attachment_filename: Attachment filenames that must all be present.
+            exclude_attachment_filename: Attachment filenames to skip.
+            attachment_extension: Attachment extensions that must all be present.
+            exclude_attachment_extension: Attachment extensions to skip.
+            sort_by: The field to sort by (default timestamp).
+            sort_order: ``"asc"`` (oldest first) or ``"desc"`` (newest first,
+                the default).
 
         Returns:
-            The result of this operation.
+            The matching messages, or an indexing response when the search index
+            isn't ready yet.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            HTTPException: The search failed, for example because a filter
+                exceeds its limit.
         """
         if self._http is None:
             raise RuntimeError("Channel is not bound to an HTTP client")
@@ -1104,6 +1379,7 @@ class Channel:
         self,
         *,
         name: str | UnsetType = UNSET,
+        type: ChannelType | UnsetType = UNSET,
         topic: str | None | UnsetType = UNSET,
         nsfw: bool | UnsetType = UNSET,
         slowmode_delay: int | None | UnsetType = UNSET,
@@ -1113,34 +1389,107 @@ class Channel:
         locked: bool | UnsetType = UNSET,
         invitable: bool | UnsetType = UNSET,
         auto_archive_duration: ThreadArchiveDuration | UnsetType = UNSET,
+        available_tags: Sequence[ForumTag] | UnsetType = UNSET,
+        default_reaction_emoji: EmojiInput | None | UnsetType = UNSET,
+        default_layout: ForumLayoutType | None | UnsetType = UNSET,
+        default_sort_order: ForumOrderType | None | UnsetType = UNSET,
+        default_tag_setting: str | None | UnsetType = UNSET,
+        require_tag: bool | UnsetType = UNSET,
+        hide_media_download_options: bool | UnsetType = UNSET,
+        pinned: bool | UnsetType = UNSET,
+        applied_tags: Sequence[ForumTag | int] | UnsetType = UNSET,
         reason: str | None = None,
     ) -> Channel:
-        """Edit this channel or thread; only the arguments you pass are sent.
+        """Edit this channel or thread. Only the arguments you pass are sent.
 
-        Thread owners and moderators can rename, archive, lock and change
-        ``auto_archive_duration`` or ``invitable``; any member can unarchive.
-        Changing slowmode or unlocking needs a thread moderator.
+        A guild channel needs `MANAGE_CHANNELS`. Thread owners and moderators can
+        rename, archive, lock and change `auto_archive_duration` or `invitable`;
+        any member can unarchive. Changing slowmode or unlocking needs a thread
+        moderator. This object is not updated; use the returned channel.
 
         Args:
-            name: New name, 1 to 100 characters for a thread.
-            topic: New topic; None clears it.
-            nsfw: Whether the channel is age restricted.
-            slowmode_delay: Slowmode in seconds (0-21600); None sets 0 on a thread.
-            default_auto_archive_duration: Stored default archive duration for
-                threads in a text or announcement channel; None clears it.
-            default_thread_slowmode_delay: Slowmode copied to new threads in this
-                channel; None clears it.
-            archived: Whether the thread is archived.
-            locked: Whether only moderators can act in the thread.
-            invitable: Whether non-moderators can add members to a private thread.
-            auto_archive_duration: Minutes of inactivity before the thread archives.
-            reason: Audit log reason.
+            name: The new name (1 to 100 characters for a thread).
+            type: `ChannelType.GUILD_TEXT` or `ChannelType.GUILD_ANNOUNCEMENT`,
+                to convert between a text and an announcement channel.
+                Converting back to text removes every follow.
+            topic: The new topic, or `None` to clear it.
+            nsfw: Whether the channel is age-restricted.
+            slowmode_delay: The slowmode delay in seconds (0 to 21600). `None`
+                sets 0 on a thread.
+            default_auto_archive_duration: The stored default archive duration
+                for threads in a text or announcement channel, or `None` to
+                clear it.
+            default_thread_slowmode_delay: The slowmode delay copied to new
+                threads in this channel, or `None` to clear it.
+            archived: Whether the thread is archived. Threads only.
+            locked: Whether only moderators can act in the thread. Threads only.
+            invitable: Whether non-moderators can add members to a private
+                thread. Private threads only.
+            auto_archive_duration: Minutes of inactivity before the thread
+                archives. Threads only.
+            available_tags: The complete tag set of a forum or media channel (at
+                most 20). Tags from `available_tags` are kept, new
+                [ForumTag][fluxer.ForumTag] objects are created, and tags left
+                out are deleted.
+            default_reaction_emoji: The reaction shown on each forum post, or
+                `None` to clear it.
+            default_layout: The forum's default post layout, or `None` to reset
+                it to `not_set`. Media channels ignore it.
+            default_sort_order: The forum's default post sort order, or `None` to
+                clear it.
+            default_tag_setting: ``"match_some"`` or ``"match_all"`` for post
+                searches, or `None` to reset it to ``match_some``.
+            require_tag: Whether new forum posts need a tag. Forum and media
+                channels only.
+            hide_media_download_options: Whether clients hide media download
+                options. Media channels only.
+            pinned: Whether this forum post is pinned in its channel. A channel
+                has at most one pinned post.
+            applied_tags: The complete set of tags (or tag IDs) on a forum post
+                (at most 5).
+            reason: The reason shown in the audit log.
 
         Returns:
             The updated channel.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission for one of the changes.
+            NotFound: The channel no longer exists.
+            HTTPException: Editing the channel failed.
         """
         http = self._require_http()
         payload: dict[str, Any] = {}
+        if not isinstance(available_tags, UnsetType):
+            payload["available_tags"] = [tag.to_dict() for tag in available_tags]
+        if not isinstance(default_reaction_emoji, UnsetType):
+            payload["default_reaction_emoji"] = (
+                _emoji_fields(default_reaction_emoji)
+                if default_reaction_emoji is not None
+                else None
+            )
+        if not isinstance(default_layout, UnsetType):
+            payload["default_forum_layout"] = (
+                int(default_layout) if default_layout is not None else None
+            )
+        if not isinstance(default_sort_order, UnsetType):
+            payload["default_sort_order"] = (
+                int(default_sort_order) if default_sort_order is not None else None
+            )
+        if not isinstance(default_tag_setting, UnsetType):
+            payload["default_tag_setting"] = default_tag_setting
+        if not isinstance(applied_tags, UnsetType):
+            payload["applied_tags"] = [_tag_id(tag) for tag in applied_tags]
+        flags = self.flags.value
+        for bit, enabled in (
+            (1 << 1, pinned),
+            (1 << 4, require_tag),
+            (1 << 15, hide_media_download_options),
+        ):
+            if not isinstance(enabled, UnsetType):
+                flags = flags | bit if enabled else flags & ~bit
+        if flags != self.flags.value:
+            payload["flags"] = flags
         if not isinstance(slowmode_delay, UnsetType):
             payload["rate_limit_per_user"] = slowmode_delay
         if not isinstance(default_auto_archive_duration, UnsetType):
@@ -1157,8 +1506,15 @@ class Channel:
         ):
             if not isinstance(value, UnsetType):
                 payload[key] = value
+        if not isinstance(type, UnsetType):
+            payload["type"] = int(type)
         data = await http.modify_channel(
-            self.id, name=name, topic=topic, nsfw=nsfw, reason=reason, **payload
+            self.id,
+            name=name,
+            topic=topic,
+            nsfw=nsfw,
+            reason=reason,
+            **payload,
         )
         channel = _snapshot(Channel.from_data, data, http)
         channel._guild = self._guild
@@ -1167,13 +1523,19 @@ class Channel:
         return channel
 
     async def delete(self, *, reason: str | None = None) -> None:
-        """Delete this channel or thread.
+        """Delete this channel or thread, close this DM, or leave this group DM.
+
+        Deleting a guild channel needs `MANAGE_CHANNELS`; deleting a thread (and
+        its messages) needs a thread moderator.
 
         Args:
-            reason: Audit log reason.
+            reason: The reason shown in the audit log.
 
-        Returns:
-            None.
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to delete this channel.
+            NotFound: The channel no longer exists.
+            HTTPException: Deleting the channel failed.
         """
         await self._require_http().delete_channel(self.id, reason=reason)
 
@@ -1190,25 +1552,37 @@ class Channel:
     ) -> Channel:
         """Start a thread in this text or announcement channel.
 
-        With ``message``, the thread starts from that message and is public (an
-        announcement thread in an announcement channel); ``type`` and
-        ``invitable`` are ignored, as Fluxer does not accept them there.
+        With `message`, the thread starts from that message and is public (an
+        announcement thread in an announcement channel); `type` and `invitable`
+        are ignored, as Fluxer does not accept them there.
 
         Args:
-            name: Thread name, 1 to 100 characters.
+            name: The thread name, 1 to 100 characters.
             message: The message, or its ID, to start the thread from.
             auto_archive_duration: Minutes of inactivity before archiving. When
                 omitted Fluxer uses 4320; it does not apply the channel's
-                ``default_auto_archive_duration`` to new threads.
-            type: Thread type for a thread without a message; defaults to
-                ``ChannelType.PRIVATE_THREAD``.
-            reason: Audit log reason.
-            invitable: Whether non-moderators can add members to a private thread.
-            slowmode_delay: Slowmode in seconds; defaults to the channel's.
+                `default_auto_archive_duration` to new threads.
+            type: The thread type for a thread without a message. Defaults to
+                `ChannelType.PRIVATE_THREAD`.
+            reason: The reason shown in the audit log.
+            invitable: Whether non-moderators can add members to a private
+                thread.
+            slowmode_delay: The slowmode delay in seconds. Defaults to the
+                channel's `default_thread_slowmode_delay`.
 
         Returns:
             The created thread.
+
+        Raises:
+            TypeError: This is a forum or media channel; use `create_post()`.
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to create threads here.
+            HTTPException: Creating the thread failed.
         """
+        if self.is_forum:
+            raise TypeError(
+                "Forum and media channels have posts; use create_post() to start one"
+            )
         http = self._require_http()
         rate_limit: int | UnsetType = (
             UNSET if slowmode_delay is None else slowmode_delay
@@ -1237,6 +1611,397 @@ class Channel:
             )
         return self._bind_thread(data, http)
 
+    async def follow(
+        self, *, destination: Channel | int, reason: str | None = None
+    ) -> Webhook:
+        """Follow this announcement channel into a guild text channel.
+
+        Fluxer creates a channel follower webhook in `destination` and copies
+        every message published here into it from then on. You need
+        `VIEW_CHANNEL` here and `VIEW_CHANNEL` and `MANAGE_WEBHOOKS` in
+        `destination`. Delete the returned webhook to unfollow.
+
+        Args:
+            destination: The guild text channel (or its ID) that gets the copies.
+            reason: The reason shown in the destination guild's audit log.
+
+        Returns:
+            The follower webhook, fetched after the follow is created.
+
+        Raises:
+            TypeError: This is not an announcement channel, or `destination` is
+                a channel that isn't a guild text channel.
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack a permission needed here or in `destination`.
+            HTTPException: Following the channel failed.
+        """
+        if not self.is_announcement:
+            raise TypeError(
+                f"Only announcement channels can be followed (type={self.type})"
+            )
+        if (
+            isinstance(destination, Channel)
+            and destination.type != ChannelType.GUILD_TEXT
+        ):
+            raise TypeError(
+                f"Follows go into a guild text channel (type={destination.type})"
+            )
+        http = self._require_http()
+        target = (
+            destination.id if isinstance(destination, Channel) else int(destination)
+        )
+        followed = await http.follow_channel(self.id, target, reason=reason)
+        data = await http.get_webhook(followed["webhook_id"])
+        return Webhook.from_data(data, http)
+
+    async def follower_stats(self) -> ChannelFollowerStats:
+        """Count the channels and guilds that follow this announcement channel.
+
+        The counts can be up to 60 seconds old.
+
+        Returns:
+            The follower counts.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't view this channel.
+            HTTPException: Fetching the counts failed, for example because this
+                isn't an announcement channel.
+        """
+        data = await self._require_http().get_channel_follower_stats(self.id)
+        return ChannelFollowerStats(
+            channel_count=int(data["channel_count"]),
+            guild_count=int(data["guild_count"]),
+        )
+
+    async def create_post(
+        self,
+        *,
+        name: str,
+        content: str | None = None,
+        embed: Embed | None = None,
+        embeds: list[Embed] | None = None,
+        file: File | None = None,
+        files: list[File] | None = None,
+        stickers: Sequence[Any] | None = None,
+        allowed_mentions: Any | None = None,
+        applied_tags: Sequence[ForumTag | int] | None = None,
+        suppress_embeds: bool = False,
+        auto_archive_duration: ThreadArchiveDuration | UnsetType = UNSET,
+        slowmode_delay: int | None = None,
+        reason: str | None = None,
+    ) -> ThreadWithMessage:
+        """Create a post in this forum or media channel.
+
+        A post is a public thread with a first message, so it needs content, an
+        embed, a file or a sticker. The equivalent is
+        `ForumChannel.create_thread()`; on the unified `Channel` the two return
+        different things, so posts have their own method.
+
+        Args:
+            name: The post title, 1 to 100 characters.
+            content: The text of the first message.
+            embed: A single embed for the first message.
+            embeds: A list of embeds for the first message.
+            file: A single file to attach.
+            files: A list of files to attach.
+            stickers: Stickers (or sticker IDs) to send, at most 3.
+            allowed_mentions: The mention policy, merged over the client's
+                default.
+            applied_tags: Tags (or tag IDs) to apply, at most 5. Required when
+                the channel has `flags.require_tag`.
+            suppress_embeds: Whether to hide link embeds in the first message.
+            auto_archive_duration: Minutes of inactivity before archiving.
+                Fluxer defaults to 4320.
+            slowmode_delay: The slowmode delay in seconds. Defaults to the
+                channel's `default_thread_slowmode_delay`.
+            reason: The reason shown in the audit log.
+
+        Returns:
+            The post and its first message.
+
+        Raises:
+            TypeError: This is not a forum or media channel.
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to post here.
+            HTTPException: Creating the post failed, for example because a
+                required tag is missing.
+        """
+        if not self.is_forum:
+            raise TypeError(
+                f"Only forum and media channels have posts (type={self.type})"
+            )
+        http = self._require_http()
+        embed_list = [embed] if embed is not None else embeds
+        file_list: list[dict[str, Any]] | None = None
+        if file is not None:
+            file_list = [file.to_dict()]
+        elif files is not None:
+            file_list = [f.to_dict() for f in files]
+        data = await http.start_forum_post(
+            self.id,
+            name=name,
+            content=content,
+            embeds=embed_list,
+            files=file_list,
+            sticker_ids=[getattr(item, "id", item) for item in stickers]
+            if stickers is not None
+            else None,
+            allowed_mentions=allowed_mentions,
+            flags=(1 << 2) if suppress_embeds else None,
+            applied_tags=[_tag_id(tag) for tag in applied_tags]
+            if applied_tags is not None
+            else None,
+            auto_archive_duration=auto_archive_duration,
+            rate_limit_per_user=UNSET if slowmode_delay is None else slowmode_delay,
+            reason=reason,
+        )
+        thread = self._bind_thread(data, http)
+        message = _snapshot(Message.from_data, data["message"], http)
+        message._channel = thread
+        message._cache_guild(self.guild)
+        return ThreadWithMessage(thread, message)
+
+    def _tag_from_channel(self, data: dict[str, Any], name: str) -> ForumTag:
+        """Pick a tag by name from a channel response; tag names are unique."""
+        updated = _snapshot(Channel.from_data, data, self._http)
+        self.available_tags = updated.available_tags
+        tag = next((t for t in updated.available_tags if t.name == name), None)
+        if tag is None:
+            raise RuntimeError(f"The channel response has no tag named {name!r}")
+        return tag
+
+    async def create_tag(
+        self,
+        *,
+        name: str,
+        emoji: EmojiInput | None = None,
+        moderated: bool = False,
+        reason: str | None = None,
+    ) -> ForumTag:
+        """Add a tag to this forum or media channel.
+
+        You need the `MANAGE_CHANNELS` permission. `available_tags` is updated
+        in place.
+
+        Args:
+            name: The tag name, 1 to 50 characters, unique within the channel.
+            emoji: A Unicode emoji or a custom emoji of this guild.
+            moderated: Whether only thread moderators can apply the tag.
+            reason: The reason shown in the audit log.
+
+        Returns:
+            The created tag.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client, or the
+                response has no tag with this name.
+            Forbidden: You lack the permission to manage this channel.
+            HTTPException: Creating the tag failed, for example because the
+                channel already has 20 tags.
+        """
+        data = await self._require_http().create_forum_tag(
+            self.id,
+            ForumTag(name=name, emoji=emoji, moderated=moderated).to_dict(),
+            reason=reason,
+        )
+        return self._tag_from_channel(data, name)
+
+    async def edit_tag(
+        self,
+        tag: ForumTag | int,
+        /,
+        *,
+        name: str,
+        emoji: EmojiInput | None = None,
+        moderated: bool = False,
+        reason: str | None = None,
+    ) -> ForumTag:
+        """Replace one of this forum's tags.
+
+        Fluxer replaces the whole tag, so pass every field you want to keep;
+        omitted fields reset to their defaults. You need the `MANAGE_CHANNELS`
+        permission. `available_tags` is updated in place.
+
+        Args:
+            tag: The tag, or its ID.
+            name: The tag name, 1 to 50 characters.
+            emoji: A Unicode emoji or a custom emoji of this guild, or `None` for
+                no emoji.
+            moderated: Whether only thread moderators can apply the tag.
+            reason: The reason shown in the audit log.
+
+        Returns:
+            The updated tag.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client, or the
+                response has no tag with this name.
+            Forbidden: You lack the permission to manage this channel.
+            NotFound: The tag doesn't exist.
+            HTTPException: Editing the tag failed.
+        """
+        payload = ForumTag(name=name, emoji=emoji, moderated=moderated).to_dict()
+        data = await self._require_http().modify_forum_tag(
+            self.id, _tag_id(tag), payload, reason=reason
+        )
+        return self._tag_from_channel(data, name)
+
+    async def delete_tag(
+        self, tag: ForumTag | int, /, *, reason: str | None = None
+    ) -> None:
+        """Delete one of this forum's tags. Posts stop listing it.
+
+        You need the `MANAGE_CHANNELS` permission. `available_tags` is updated
+        in place.
+
+        Args:
+            tag: The tag, or its ID.
+            reason: The reason shown in the audit log.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to manage this channel.
+            NotFound: The tag doesn't exist.
+            HTTPException: Deleting the tag failed.
+        """
+        data = await self._require_http().delete_forum_tag(
+            self.id, _tag_id(tag), reason=reason
+        )
+        self.available_tags = _snapshot(
+            Channel.from_data, data, self._http
+        ).available_tags
+
+    async def search_threads(
+        self,
+        *,
+        name: str | None = None,
+        tags: Sequence[ForumTag | int] | None = None,
+        tag_setting: Literal["match_some", "match_all"] | None = None,
+        archived: bool | None = None,
+        sort_by: Literal[
+            "last_message_time", "archive_time", "relevance", "creation_time"
+        ]
+        | None = None,
+        sort_order: Literal["asc", "desc"] | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+        before: Any | None = None,
+        after: Any | None = None,
+    ) -> ThreadSearchResult:
+        """Search this channel's threads or forum posts by name and tag.
+
+        Unlike the cache, this finds archived threads too. A caller who isn't a
+        thread moderator only finds public threads and private threads they
+        joined. This has no equivalent.
+
+        Args:
+            name: Text to match in thread names, at most 100 characters.
+            tags: Forum tags (or tag IDs) to filter by, at most 20.
+            tag_setting: Whether a post needs any (``match_some``) or every
+                (``match_all``) tag. Defaults to `default_tag_setting`.
+            archived: `True` for only archived threads, `False` for only active
+                ones. Both by default.
+            sort_by: The sort key. ``last_message_time`` by default.
+            sort_order: ``desc`` (default) or ``asc``.
+            limit: Threads per page, 1 to 25 (default 25).
+            offset: Threads to skip, for paging (at most 9975).
+            before: A thread, an object with an `id`, or an ID; only older
+                threads match.
+            after: A thread, an object with an `id`, or an ID; only newer
+                threads match.
+
+        Returns:
+            One page of results. While Fluxer builds the thread index the
+            result has `indexing=True`; retry after `retry_after` seconds.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't view this channel.
+            HTTPException: The search failed.
+        """
+        http = self._require_http()
+        data = await http.search_threads(
+            self.id,
+            name=name,
+            tag_ids=[_tag_id(tag) for tag in tags] if tags is not None else None,
+            tag_setting=tag_setting,
+            archived=archived,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            limit=limit,
+            offset=offset,
+            max_id=int(getattr(before, "id", before)) if before is not None else None,
+            min_id=int(getattr(after, "id", after)) if after is not None else None,
+        )
+        if data.get("code") == "SEARCH_INDEX_NOT_READY":
+            return ThreadSearchResult(
+                indexing=True, retry_after=float(data.get("retry_after", 2))
+            )
+        members = {
+            int(item["id"]): item
+            for item in data.get("members", [])
+            if item.get("id") is not None
+        }
+        threads = []
+        for item in data.get("threads", []):
+            thread = self._bind_thread(item, http)
+            if thread.id in members:
+                thread._me = self._own_thread_member(members[thread.id], thread.id)
+            threads.append(thread)
+        by_id = {thread.id: thread for thread in threads}
+        first_messages = []
+        for item in data.get("first_messages", []):
+            message = _snapshot(Message.from_data, item, http)
+            message._channel = by_id.get(message.channel_id)
+            message._cache_guild(self.guild)
+            first_messages.append(message)
+        return ThreadSearchResult(
+            threads=threads,
+            has_more=bool(data.get("has_more", False)),
+            total_results=int(data.get("total_results", len(threads))),
+            first_messages=first_messages,
+        )
+
+    async def fetch_post_data(
+        self, posts: Sequence[Any], /
+    ) -> dict[int, ForumPostData]:
+        """Fetch the creator and first message of up to 100 forum posts.
+
+        This has no equivalent.
+
+        Args:
+            posts: Posts (threads) or post IDs in this forum or media channel.
+
+        Returns:
+            Post data keyed by post ID. An ID that isn't a post in this channel
+            maps to empty post data.
+
+        Raises:
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't view this channel.
+            HTTPException: Fetching the post data failed.
+        """
+        http = self._require_http()
+        data = await http.get_forum_post_data(
+            self.id, [int(getattr(post, "id", post)) for post in posts]
+        )
+        result: dict[int, ForumPostData] = {}
+        for post_id, item in (data.get("threads") or {}).items():
+            owner = item.get("owner")
+            first = item.get("first_message")
+            message = None
+            if isinstance(first, dict):
+                message = _snapshot(Message.from_data, first, http)
+                message._cache_guild(self.guild)
+            result[int(post_id)] = ForumPostData(
+                owner=GuildMember.from_data(owner, http, guild_id=self.guild_id)
+                if isinstance(owner, dict)
+                else None,
+                first_message=message,
+            )
+        return result
+
     async def archived_threads(
         self,
         *,
@@ -1247,21 +2012,26 @@ class Channel:
     ) -> AsyncIterator[Channel]:
         """Iterate over this channel's archived threads, newest first.
 
-        Private archived threads need a thread moderator; ``joined=True`` lists
-        only the private threads the current user is in.
+        Fetches pages of up to 100 as needed. Private archived threads need a
+        thread moderator; `joined=True` lists only the private threads the
+        current user is in.
 
         Args:
             private: Whether to list private instead of public threads.
-            joined: Whether to list only joined private threads; needs ``private``.
-            limit: Maximum threads to yield; None yields every thread.
-            before: A datetime, or an object with an ``id`` such as a thread,
-                bounding the results.
+            joined: Whether to list only joined private threads. Needs
+                `private`.
+            limit: The most threads to yield, or `None` for every thread.
+            before: A datetime, or an object with an `id` such as a thread. Only
+                threads archived before it are listed.
 
         Yields:
             Each archived thread.
 
         Raises:
-            ValueError: ``joined`` was set without ``private``.
+            ValueError: `joined` was set without `private`.
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to list these threads.
+            HTTPException: Fetching a page failed.
         """
         if joined and not private:
             raise ValueError("joined=True requires private=True")
@@ -1322,30 +2092,41 @@ class Channel:
     async def join(self) -> None:
         """Join this thread.
 
-        Returns:
-            None.
+        You need to be able to view the thread, and to be a thread moderator if
+        it is locked.
+
+        Raises:
+            TypeError: This channel isn't a thread.
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You can't join this thread.
+            HTTPException: Joining failed.
         """
         await self._require_thread("be joined").join_thread(self.id)
 
     async def leave(self) -> None:
         """Leave this thread.
 
-        Returns:
-            None.
+        Raises:
+            TypeError: This channel isn't a thread.
+            RuntimeError: The channel is not bound to an HTTP client.
+            HTTPException: Leaving failed.
         """
         await self._require_thread("be left").leave_thread(self.id)
 
     async def add_user(self, user: Any, /) -> None:
         """Add a user to this thread.
 
-        Needs ``SEND_MESSAGES_IN_THREADS``; in a private thread that is not
+        Needs `SEND_MESSAGES_IN_THREADS`; in a private thread that isn't
         invitable, you or the user must be a thread moderator.
 
         Args:
-            user: The user, member or ID to add.
+            user: The user, member or user ID to add.
 
-        Returns:
-            None.
+        Raises:
+            TypeError: This channel isn't a thread.
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to add members.
+            HTTPException: Adding the user failed.
         """
         http = self._require_thread("have members added")
         await http.add_thread_member(self.id, getattr(user, "id", user))
@@ -1356,32 +2137,49 @@ class Channel:
         Needs a thread moderator, or the owner of a private thread.
 
         Args:
-            user: The user, member or ID to remove.
+            user: The user, member or user ID to remove.
 
-        Returns:
-            None.
+        Raises:
+            TypeError: This channel isn't a thread.
+            RuntimeError: The channel is not bound to an HTTP client.
+            Forbidden: You lack the permission to remove members.
+            HTTPException: Removing the user failed.
         """
         http = self._require_thread("have members removed")
         await http.remove_thread_member(self.id, getattr(user, "id", user))
 
     async def fetch_member(self, user_id: int, /) -> ThreadMember:
-        """Fetch one member of this thread; bots only.
+        """Fetch one member of this thread. Bots only.
 
         Args:
             user_id: The member's user ID.
 
         Returns:
             The thread membership.
+
+        Raises:
+            TypeError: This channel isn't a thread.
+            RuntimeError: The channel is not bound to an HTTP client.
+            NotFound: The user isn't in the thread, or you aren't a bot.
+            HTTPException: Fetching the member failed.
         """
         http = self._require_thread("fetch members")
         data = await http.get_thread_member(self.id, user_id)
         return self._thread_member(data, self.id)
 
     async def fetch_members(self) -> list[ThreadMember]:
-        """Fetch every member of this thread; bots only.
+        """Fetch every member of this thread. Bots only.
+
+        Fetches pages of 100 until the list is complete.
 
         Returns:
             The thread memberships in ascending user ID order.
+
+        Raises:
+            TypeError: This channel isn't a thread.
+            RuntimeError: The channel is not bound to an HTTP client.
+            NotFound: The thread doesn't exist, or you aren't a bot.
+            HTTPException: Fetching a page failed.
         """
         http = self._require_thread("fetch members")
         result: list[ThreadMember] = []
@@ -1400,17 +2198,22 @@ class Channel:
         self_mute: bool = False,
         self_deaf: bool = False,
     ) -> VoiceClient:
-        """Join this voice channel and return a connected VoiceClient.
+        """Join this voice channel.
 
-        Requires fluxer.py[voice].
+        Same as `client.join_voice(channel.guild_id, channel.id, ...)`. Needs the
+        `voice` extra (``pip install "fluxer.py[voice]"``).
 
         Args:
-            client: Client used by this operation.
-            self_mute: Whether this voice connection starts with the local microphone muted.
-            self_deaf: Whether this voice connection starts locally deafened.
+            client: The client whose voice connection to use.
+            self_mute: Whether to join with your microphone muted.
+            self_deaf: Whether to join deafened.
 
         Returns:
-            The result of this operation.
+            The connected voice client.
+
+        Raises:
+            TypeError: This isn't a guild voice channel.
+            ValueError: The channel has no guild ID.
         """
         if not self.is_voice_channel:
             raise TypeError(f"Cannot connect to a non-voice channel (type={self.type})")
@@ -1421,23 +2224,12 @@ class Channel:
         )
 
     def __eq__(self, other: object) -> bool:
-        """Compare this object with another value using its identity semantics.
-
-        Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Return whether `other` is a channel with the same ID."""
         return isinstance(other, Channel) and self.id == other.id
 
     def __hash__(self) -> int:
-        """Return the hash used for identity-based collection lookup.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return a hash of the channel ID."""
         return hash(self.id)
 
 
-__all__ = ("Channel",)
+__all__ = ("Channel", "ChannelFollowerStats")

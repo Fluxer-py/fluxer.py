@@ -1,4 +1,4 @@
-"""Fluxer-native call, RTC, and voice-adjacent API models."""
+"""Models for DM calls, RTC regions, slowmode state and voice debugging."""
 
 from .fluxer_models import (
     CallEligibility,

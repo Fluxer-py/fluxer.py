@@ -1,7 +1,4 @@
-"""User helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `User` model for Fluxer accounts and its `PendingBulkMessageDeletion` helper."""
 
 from __future__ import annotations
 
@@ -25,12 +22,17 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class PendingBulkMessageDeletion:
-    """A message deletion the account scheduled for itself.
+    """A scheduled deletion of all of the current account's messages.
+
+    Only appears on the current account's own `User` object, as
+    `User.pending_bulk_message_deletion`.
 
     Attributes:
-        scheduled_at: When the deletion runs (ISO 8601).
-        channel_count: Number of channels with messages to delete.
-        message_count: Number of messages to delete.
+        scheduled_at: When the deletion runs, as an ISO 8601 timestamp string.
+        channel_count: The number of channels with messages to delete, counted
+            when the deletion was scheduled.
+        message_count: The number of messages to delete, counted when the
+            deletion was scheduled.
     """
 
     scheduled_at: str
@@ -39,10 +41,10 @@ class PendingBulkMessageDeletion:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> PendingBulkMessageDeletion:
-        """Build a PendingBulkMessageDeletion from its decoded payload.
+        """Build a pending deletion from its payload.
 
         Args:
-            data: Pending bulk message deletion object.
+            data: The pending bulk message deletion payload.
 
         Returns:
             The parsed pending deletion.
@@ -56,79 +58,121 @@ class PendingBulkMessageDeletion:
 
 @dataclass(slots=True)
 class User(_WeakRefable):
-    """A complete or partial Fluxer user payload.
+    """A Fluxer account.
 
-    ID-only references have an empty username until resolved from cached user data.
-    Private fields may be absent or null; raw_data retains that distinction.
+    Other accounts appear as partial users inside messages, members,
+    relationships and so on; those carry only the public fields (`id` to
+    `flags`, plus `system` and `mention_flags`). The current account's own
+    object (`Client.user`) also fills the private fields such as `email`,
+    `verified` and the `premium_*` fields. A private field that the payload
+    didn't include is `None`; check `raw_data` to tell an absent field from
+    an explicit `null`.
+
+    You get users from `Client.fetch_user()`, `Message.author` and similar;
+    don't create them yourself. Users compare equal and hash by ID, and a
+    user compares equal to a `GuildMember` with the same ID.
+    `str(user)` returns `display_name`.
 
     Attributes:
-        id: The snowflake that identifies the account.
-        username: The account username (1-32 ASCII letters, digits, or underscores).
-        discriminator: The account discriminator, four decimal digits with leading zeroes.
-        global_name: The display name of the account, or null when none is set.
-        avatar_hash: Avatar content hash, or None when no avatar is available.
-        avatar_color: The packed 24-bit RGB colour derived from the stored avatar, or null.
-        bot: Whether the account is a bot, omitted when false.
-        flags: Public user flags.
-        bio: The profile biography, or null when none is set.
-        banner_hash: Banner content hash, or None when no banner is available.
-        banner_color: The packed 24-bit RGB colour derived from the stored banner, or null.
-        system: Whether the account is a Fluxer system account, omitted when false.
-        mention_flags: Reply mention preference, omitted when the account has no preference.
-        pronouns: The profile pronouns, or null when none are set.
-        accent_color: The profile accent colour as packed 24-bit RGB, or null when none is set.
-        is_staff: Whether the account has the staff flag, including when that flag is hidden from `flags`.
-        email_bounced: Whether the mail provider marked the current email as bounced.
-        has_verified_phone: Whether phone verification is complete.
-        mfa_enabled: Whether any authenticator is configured.
-        verified: Whether the account email is verified.
-        premium_will_cancel: Whether subscription premium will cancel at the billing boundary.
-        premium_discriminator: Whether the current discriminator was selected under a premium entitlement.
-        nsfw_allowed: Whether the account can access age-restricted content.
-        has_dismissed_premium_onboarding: Whether premium onboarding was dismissed.
-        has_ever_purchased: Whether the account has completed a purchase.
-        has_unread_gift_inventory: Whether the gift inventory has unread items.
-        age_verified_adult: Whether adult age verification is complete, omitted when false.
-        force_inbound_phone_verification: The debugging switch that forces the inbound phone verification flow.
-        email: The account email address, or null when none exists.
-        phone: Always null.
-        timezone: The IANA timezone identifier stored for the account, or null when none is set.
-        premium_since: The time premium was first activated, or null.
-        premium_until: The end of current premium access, or null when no premium period is stored.
-        premium_billing_cycle: The premium billing cycle, or null.
-        premium_grace_ends_at: The end of the post-cancellation grace interval, or null when the account is not in grace.
-        password_last_changed_at: The time of the most recent password change, or null.
-        last_voice_activity_sharing_change_at: The time of the most recent bulk voice activity sharing change, or null.
-        terms_agreed_at: The time of the most recent terms acceptance, or null.
-        privacy_agreed_at: The time of the most recent privacy policy acceptance, or null.
-        premium_type: Premium type.
-        premium_lifetime_sequence: The lifetime premium sequence, or null.
-        timezone_privacy_flags: Profile field privacy flags applied to the profile timezone.
-        unread_gift_inventory_count: The number of unread gift inventory items.
-        acls: The Admin access control entries held by the account.
-        traits: The account traits, in sorted order.
-        required_actions: The ordered required actions the account must complete before unrestricted use.
-        authenticator_types: Authenticator types configured for the account.
-        pending_bulk_message_deletion: The message deletion the account scheduled for itself, or null when none is pending.
-        premium_badge_hidden: Whether the premium badge is hidden from the public profile.
-        premium_badge_masked: Whether a lifetime badge is presented as an ordinary subscription badge.
-        premium_badge_timestamp_hidden: Whether the premium activation time is hidden from the public profile.
-        premium_badge_sequence_hidden: Whether the lifetime sequence is hidden from the public profile.
-        premium_purchase_disabled: Whether premium purchasing is disabled for the account.
-        premium_enabled_override: Whether an administrative override grants premium entitlements.
-        premium_perks_disabled: Whether premium entitlements are suspended for the account.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        created_at: When this user account was created (derived from Snowflake).
-        display_name: The best display name for this user.
-        mention: Return a string that mentions this user in a message.
-        avatar: The user's avatar, or None if they use the default.
-        default_avatar: The default avatar Fluxer shows for this user.
-        display_avatar: The user's avatar, or the default avatar.
-        banner: The user's profile banner, or None.
-        avatar_url: URL for the user's avatar, or None if they use the default.
-        display_avatar_url: URL of display_avatar.
-        default_avatar_url: URL for the user's default avatar.
-        banner_url: URL for the user's banner, or None if they don't have one.
+        id: The user ID.
+        username: The username (1 to 32 ASCII letters, digits or
+            underscores). Empty for an ID-only reference that hasn't been
+            resolved from the cache.
+        discriminator: The discriminator, four digits with leading zeroes,
+            or `None` if the payload didn't include it.
+        global_name: The display name, or `None` when none is set.
+        avatar_hash: The avatar hash, or `None` when the user has no avatar.
+            Animated avatar hashes start with `a_`. Use `avatar` for an
+            [Asset][fluxer.Asset].
+        avatar_color: The 24-bit RGB colour taken from the avatar, or `None`.
+        bot: Whether the account is a bot.
+        flags: The public user flags as an integer bit mask.
+        bio: The profile biography, or `None` when none is set or not
+            included.
+        banner_hash: The profile banner hash, or `None` when the user has no
+            banner or it wasn't included. Use `banner` for an
+            [Asset][fluxer.Asset].
+        banner_color: The 24-bit RGB colour taken from the banner, or `None`.
+        system: Whether the account is a Fluxer system account.
+        mention_flags: The reply mention preference (`0` no preference, `1`
+            prefer mention, `2` prefer no mention), or `None` when there is
+            none.
+        pronouns: The profile pronouns, or `None`.
+        accent_color: The profile accent colour as 24-bit RGB, or `None`.
+        is_staff: Whether the account has the staff flag, even when it is
+            hidden from `flags`. Current account only.
+        email_bounced: Whether mail to the email address bounced. Current
+            account only.
+        has_verified_phone: Deprecated by Fluxer and always `False` when
+            present. Current account only.
+        mfa_enabled: Whether any authenticator is set up. Current account
+            only.
+        verified: Whether the email address is confirmed. Current account
+            only.
+        premium_will_cancel: Whether the premium subscription cancels at the
+            end of the period. Current account only.
+        premium_discriminator: Whether the discriminator was picked with
+            premium. Current account only.
+        nsfw_allowed: Whether the account can see age-restricted content.
+            Current account only.
+        has_dismissed_premium_onboarding: Whether premium onboarding was
+            dismissed. Current account only.
+        has_ever_purchased: Whether the account has bought anything. Current
+            account only.
+        has_unread_gift_inventory: Whether the gift inventory has unread
+            items. Current account only.
+        age_verified_adult: Whether adult age verification is complete, or
+            `None` when the payload doesn't include it.
+        force_inbound_phone_verification: A debugging switch that forces the
+            inbound phone verification flow, or `None` when the payload
+            doesn't include it.
+        email: The account email address, or `None`. Current account only.
+        phone: The phone number field. Fluxer does not expose it, so this is
+            `None`.
+        timezone: The IANA timezone name, or `None`.
+        premium_since: When premium started, as an ISO 8601 string, or
+            `None` while premium is not active.
+        premium_until: When the current premium period ends, as an ISO 8601
+            string, or `None`.
+        premium_billing_cycle: The premium billing cycle, or `None`.
+        premium_grace_ends_at: When premium access ends after
+            `premium_until` passes, as an ISO 8601 string, or `None`.
+        password_last_changed_at: When the password last changed, as an
+            ISO 8601 string, or `None`.
+        last_voice_activity_sharing_change_at: When voice activity sharing
+            last changed for all friends, as an ISO 8601 string, or `None`.
+        terms_agreed_at: When the account last accepted the terms, as an
+            ISO 8601 string, or `None`.
+        privacy_agreed_at: When the account was last shown the current
+            privacy policy, as an ISO 8601 string, or `None`.
+        premium_type: The premium type (`0` while premium is not active), or
+            `None` when not included.
+        premium_lifetime_sequence: The lifetime premium sequence number, or
+            `None`.
+        timezone_privacy_flags: The profile field privacy flags applied to
+            `timezone`, or `None`.
+        unread_gift_inventory_count: The number of unread gift inventory
+            items, or `None` when not included.
+        acls: The Admin API access entries; empty for most accounts.
+        traits: The account traits, sorted.
+        required_actions: Deprecated by Fluxer and always empty.
+        authenticator_types: The authenticator types set up for the account.
+        pending_bulk_message_deletion: The scheduled deletion of all the
+            account's messages, or `None` when none is pending.
+        premium_badge_hidden: Deprecated by Fluxer. Whether the premium badge
+            is hidden from the profile.
+        premium_badge_masked: Whether a lifetime badge shows as a
+            subscription badge.
+        premium_badge_timestamp_hidden: Whether the premium start date is
+            hidden from the profile.
+        premium_badge_sequence_hidden: Deprecated by Fluxer. Whether the
+            lifetime sequence number is hidden from the profile.
+        premium_purchase_disabled: Whether buying premium is turned off for
+            the account.
+        premium_enabled_override: Whether an admin override grants premium.
+        premium_perks_disabled: Whether premium is suspended for the account.
+        raw_data: The payload the user was built from, including fields
+            fluxer.py doesn't model. Not shown in `repr()`.
     """
 
     # Core identity fields (available everywhere)
@@ -199,14 +243,14 @@ class User(_WeakRefable):
 
     @classmethod
     def from_data(cls, data: dict[str, Any], http: HTTPClient | None = None) -> User:
-        """Build a User from its decoded payload.
+        """Build a user from a Fluxer user payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The partial or full user payload.
+            http: The HTTP client used for API calls on the user, or `None`.
 
         Returns:
-            A parsed User instance.
+            The parsed user.
         """
         return cls(
             id=int(data["id"]),
@@ -280,109 +324,62 @@ class User(_WeakRefable):
 
     @property
     def created_at(self) -> datetime:
-        """When this user account was created (derived from Snowflake).
-
-        Returns:
-            The result of this operation.
-        """
+        """When the account was created, in UTC, derived from its ID."""
         return snowflake_to_datetime(self.id)
 
     @property
     def display_name(self) -> str:
-        """The best display name for this user.
-
-        Returns global_name if set, otherwise falls back to username.
-        This is the name you should show to users.
-
-        Returns:
-            The result of this operation.
-        """
+        """The name to show for this user: `global_name` if set, else `username`."""
         return self.global_name or self.username
 
     @property
     def mention(self) -> str:
-        """Return a string that mentions this user in a message.
-
-        Returns:
-            The result of this operation.
-        """
+        """The string that mentions this user, such as ``<@123>``."""
         return f"<@{self.id}>"
 
     @property
     def avatar(self) -> Asset | None:
-        """The user's avatar, or None when they use the default avatar.
-
-        Returns:
-            The avatar asset, when the user has set one.
-        """
+        """The user's avatar, or `None` when they use the default avatar."""
         if self.avatar_hash:
             return Asset._from_avatar(self._http, self.id, self.avatar_hash)
         return None
 
     @property
     def default_avatar(self) -> Asset:
-        """The default avatar Fluxer shows for this user.
-
-        Returns:
-            The default avatar asset.
-        """
+        """The default avatar Fluxer shows for this user."""
         return Asset._from_default_avatar(self._http, self.id)
 
     @property
     def display_avatar(self) -> Asset:
-        """The avatar shown for this user: their own, or the default one.
-
-        Returns:
-            The avatar asset, falling back to the default avatar.
-        """
+        """The avatar shown for this user: `avatar`, or `default_avatar`."""
         return self.avatar or self.default_avatar
 
     @property
     def banner(self) -> Asset | None:
-        """The user's profile banner, or None when they have none.
-
-        Returns:
-            The banner asset, when the user has one.
-        """
+        """The user's profile banner, or `None` when they have none."""
         if self.banner_hash:
             return Asset._from_banner(self._http, self.id, self.banner_hash)
         return None
 
     @property
     def avatar_url(self) -> str | None:
-        """URL of :attr:`avatar`, or None if the user has the default avatar.
-
-        Returns:
-            The avatar URL, when the user has set an avatar.
-        """
+        """The URL of `avatar`, or `None` when the user has the default avatar."""
         avatar = self.avatar
         return avatar.url if avatar else None
 
     @property
     def default_avatar_url(self) -> str:
-        """URL of :attr:`default_avatar`.
-
-        Returns:
-            The default avatar URL.
-        """
+        """The URL of `default_avatar`."""
         return self.default_avatar.url
 
     @property
     def display_avatar_url(self) -> str:
-        """URL of :attr:`display_avatar`.
-
-        Returns:
-            The URL of the avatar shown for this user.
-        """
+        """The URL of `display_avatar`."""
         return self.display_avatar.url
 
     @property
     def banner_url(self) -> str | None:
-        """URL of :attr:`banner`, or None if the user has no banner.
-
-        Returns:
-            The banner URL, when the user has a banner.
-        """
+        """The URL of `banner`, or `None` when the user has no banner."""
         banner = self.banner
         return banner.url if banner else None
 
@@ -392,7 +389,12 @@ class User(_WeakRefable):
         Returns the existing DM channel if one is already open.
 
         Returns:
-            The Channel object for the DM.
+            The DM channel.
+
+        Raises:
+            RuntimeError: The user is not bound to an HTTP client.
+            Forbidden: You can't open a DM with this user.
+            HTTPException: Opening the DM failed.
         """
         # Circular import: models.channel imports this module at top level.
         from .channel import Channel  # noqa: PLC0415
@@ -412,20 +414,28 @@ class User(_WeakRefable):
         files: list[File] | None = None,
         **kwargs: Any,
     ) -> Message:
-        """Send a DM to this user.
+        """Send a direct message to this user.
 
-        Opens a DM channel, then sends the message.
+        Opens (or reuses) the DM channel with `create_dm()`, then sends the
+        message there with `Channel.send()`.
 
         Args:
-            content: The message content.
+            content: The message text.
             embed: A single embed to include.
-            embeds: Multiple embeds to include.
-            file: A single File object to attach.
-            files: Multiple File objects to attach.
-            **kwargs: Additional options forwarded to the underlying operation.
+            embeds: A list of embeds to include.
+            file: A single file to attach.
+            files: A list of files to attach.
+            **kwargs: Other keyword arguments accepted by `Channel.send()`, such
+                as `reference` or `allowed_mentions`.
 
         Returns:
-            The sent Message object.
+            The message that was sent.
+
+        Raises:
+            RuntimeError: The user is not bound to an HTTP client.
+            Forbidden: You can't message this user, for example because they
+                don't accept DMs from you.
+            HTTPException: Opening the DM or sending the message failed.
         """
         channel = await self.create_dm()
         return await channel.send(
@@ -433,35 +443,18 @@ class User(_WeakRefable):
         )
 
     def __eq__(self, other: object) -> bool:
-        """Compare this object with another value using its identity semantics.
-
-        Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Return whether `other` is a user or member with the same ID."""
         if isinstance(other, User):
             return self.id == other.id
         # Defer to the other operand so a GuildMember compares equal by ID.
         return NotImplemented
 
     def __hash__(self) -> int:
-        """Return the hash used for identity-based collection lookup.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return a hash of the user ID."""
         return hash(self.id)
 
     def __str__(self) -> str:
-        """Return the user's display name.
-
-        Uses global_name if available, otherwise username.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return `display_name`."""
         return self.global_name or self.username
 
 

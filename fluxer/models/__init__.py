@@ -1,6 +1,6 @@
-"""Init helpers and public types for fluxer.py.
+"""The data models fluxer.py builds from Fluxer API payloads.
 
-This module documents the existing implementation and its supported public surface.
+Everything here is also importable from the top-level `fluxer` package.
 """
 
 from .attachment import Attachment
@@ -14,10 +14,12 @@ from .embed import (
     EmbedProvider,
 )
 from .emoji import Emoji
+from .forum import ForumPostData, ForumTag, ThreadWithMessage
 from .guild import Guild
 from .member import GuildMember
 from .message import (
     ChannelMention,
+    CrosspostSourceGuild,
     DeletedReferencedMessage,
     MessageCall,
     Message,
@@ -35,7 +37,7 @@ from .reaction import (
     Reaction,
 )
 from .role import Role
-from .thread import ThreadMember, ThreadMetadata
+from .thread import ThreadMember, ThreadMetadata, ThreadSearchResult
 from .user import PendingBulkMessageDeletion, User
 from .voice import VoiceState
 from .webhook import Webhook, WebhookMessage
@@ -56,12 +58,17 @@ __all__ = [
     "MutualGuild",
     "PendingBulkMessageDeletion",
     "Emoji",
+    "ForumTag",
+    "ForumPostData",
+    "ThreadSearchResult",
+    "ThreadWithMessage",
     "Guild",
     "GuildMember",
     "Message",
     "MessageReference",
     "MessageSnapshot",
     "DeletedReferencedMessage",
+    "CrosspostSourceGuild",
     "PartialMessage",
     "PartialEmoji",
     "Reaction",

@@ -242,3 +242,97 @@ async def test_retry_exhaustion_preserves_last_http_error():
         await http.get_current_user()
     assert caught.value.status == 503
     assert caught.value.code == "TEMPORARY"
+
+
+@pytest.mark.asyncio
+async def test_default_instance_is_fluxer_com():
+    from fluxer._endpoints import Endpoints
+    from fluxer.http import DEFAULT_API_URL
+
+    class DiscoveryResponse(Response):
+        def raise_for_status(self):
+            pass
+
+        async def json(self):
+            return {
+                "endpoints": {
+                    "api_public": "https://fluxer.com/api",
+                    "gateway": "wss://gateway.fluxer.com",
+                    "media": "https://media.test",
+                    "static_cdn": "https://static.test",
+                    "invite": "https://invite.test",
+                    "webapp": "https://fluxer.com",
+                }
+            }
+
+    class DiscoverySession:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append(url)
+            return DiscoveryResponse()
+
+    session = DiscoverySession()
+    endpoints = Endpoints(None, None)
+    await endpoints.initialize(cast(aiohttp.ClientSession, session))
+    assert session.calls == ["https://fluxer.com/.well-known/fluxer"]
+    assert endpoints.api == DEFAULT_API_URL == "https://fluxer.com/api/v1"
+
+
+def test_webhook_url_on_api_path_prefix():
+    import fluxer
+
+    webhook = fluxer.Webhook.from_url("https://fluxer.com/api/v1/webhooks/5/tok")
+    assert (webhook.id, webhook.token) == (5, "tok")
+    assert webhook._url_base == "https://fluxer.com/api/v1"
+
+
+@pytest.mark.asyncio
+async def test_invalid_form_body_reports_each_failed_field():
+    from fluxer.errors import BadRequest
+
+    body = {
+        "code": "INVALID_FORM_BODY",
+        "message": "Invalid form body.",
+        "errors": [
+            {
+                "path": "content",
+                "code": "STRING_LENGTH_INVALID",
+                "message": "String length must be between 1 and 2000 characters.",
+            },
+            {"path": "embeds.0.title", "message": "Too long."},
+        ],
+    }
+    http = client(
+        Response(
+            400,
+            body,
+            headers={"content-type": "application/json", "X-Request-ID": "req-42"},
+        )
+    )
+    with pytest.raises(BadRequest) as info:
+        await http.send_message(1, content="x" * 3000)
+    error = info.value
+    assert error.request_id == "req-42"
+    assert [item["path"] for item in error.errors] == ["content", "embeds.0.title"]
+    assert str(error) == (
+        "400 INVALID_FORM_BODY: Invalid form body. ["
+        "content: STRING_LENGTH_INVALID - String length must be between 1 and 2000 characters.; "
+        "embeds.0.title - Too long.] (request ID: req-42)"
+    )
+
+
+def test_unexpected_errors_shape_never_hides_the_failure():
+    from fluxer.errors import http_exception_from_status
+
+    nested = http_exception_from_status(
+        400, "INVALID_FORM_BODY", "Invalid form body.", errors={"content": {}}
+    )
+    assert str(nested) == "400 INVALID_FORM_BODY: Invalid form body."
+    assert nested.errors == []
+    odd = http_exception_from_status(
+        400, "INVALID_FORM_BODY", "Invalid form body.", errors=["bad"]
+    )
+    assert odd.errors == [{"message": "bad"}]
+    assert str(odd) == "400 INVALID_FORM_BODY: Invalid form body. [root - bad]"

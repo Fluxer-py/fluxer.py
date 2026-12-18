@@ -1,7 +1,7 @@
-"""Internal payload primitives shared by existing Fluxer operations.
+"""Internal helper types: the `UNSET` sentinel and small payload TypedDicts.
 
-The unset value distinguishes an omitted update from an explicit JSON null.
-These helpers are implementation details, not additional resource APIs.
+`UNSET` tells an omitted argument apart from an explicit `None`, which is sent as
+JSON ``null``. Nothing here is public API.
 """
 
 from __future__ import annotations
@@ -12,28 +12,20 @@ __all__: tuple[str, ...] = ()
 
 
 class UnsetType:
-    """Represent an omitted field using one stateless, false-valued sentinel.
+    """Type of the `UNSET` sentinel, which marks an argument as not given.
 
-    Note:
-        This internal type carries no mutable state.
+    `UNSET` is falsy, so check for it with `isinstance(value, UnsetType)` or
+    `value is UNSET` rather than truthiness when `None` is also meaningful.
     """
 
     __slots__ = ()
 
     def __repr__(self) -> str:
-        """Return a diagnostic representation of this object.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return ``"UNSET"``."""
         return "UNSET"
 
     def __bool__(self) -> bool:
-        """Return the truth value of the current object state.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Return `False`, so `UNSET` is falsy."""
         return False
 
 
@@ -41,11 +33,12 @@ UNSET = UnsetType()
 
 
 class PinPage(TypedDict):
-    """Describe a single timestamp-paginated response from the pins route.
+    """One page of a channel's pinned messages, as returned by the pins route.
 
     Attributes:
-        items: Pin entries containing message and pinned_at metadata.
-        has_more: Has more used by this operation.
+        items: The pins on this page, each a dict with ``message`` and
+            ``pinned_at``.
+        has_more: Whether older pins remain after this page.
     """
 
     items: list[dict[str, Any]]
@@ -53,11 +46,11 @@ class PinPage(TypedDict):
 
 
 class UploadFile(TypedDict):
-    """Hold repeatable bytes for an existing direct multipart upload.
+    """One file for a multipart upload.
 
     Attributes:
-        filename: Filename presented to the server and recipients.
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+        filename: The name the file is uploaded under.
+        data: The file content.
     """
 
     filename: str
@@ -65,12 +58,14 @@ class UploadFile(TypedDict):
 
 
 def optional_id(value: Any) -> int | None:
-    """Decode a nullable identifier without treating zero as absence.
+    """Convert an optional ID from a payload to an integer.
+
+    Unlike a truthiness check, ``0`` stays ``0`` instead of becoming `None`.
 
     Args:
-        value: Value to convert, assign, or compare.
+        value: The ID as an integer or decimal string, or `None`.
 
     Returns:
-        The result of this operation.
+        The ID as an `int`, or `None` when `value` is `None`.
     """
     return None if value is None else int(value)

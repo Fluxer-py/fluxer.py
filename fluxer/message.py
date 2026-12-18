@@ -1,12 +1,13 @@
-"""Message helpers and public types for fluxer.py.
+"""Re-exports `Message`, `PartialMessage`, `Attachment` and related message models.
 
-This module documents the existing implementation and its supported public surface.
+The related models are the message reference and snapshot classes.
 """
 
 from __future__ import annotations
 
 from .models.attachment import Attachment
 from .models.message import (
+    CrosspostSourceGuild,
     DeletedReferencedMessage,
     Message,
     MessageReference,
@@ -20,5 +21,6 @@ __all__ = (
     "MessageReference",
     "MessageSnapshot",
     "DeletedReferencedMessage",
+    "CrosspostSourceGuild",
     "PartialMessage",
 )

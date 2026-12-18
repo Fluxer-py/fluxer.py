@@ -1,31 +1,113 @@
 [project]
 site_url = "https://py.fluxer.how/"
 site_name = "Fluxer.py - Docs"
-# site_description = "Your project description"
-# site_author = "Your name"
+site_description = "A Python wrapper for the Fluxer chat platform API."
 
-# copyright = "Copyright &copy; 2026 Your name"
+repo_url = "https://github.com/Fluxer-py/fluxer.py"
+repo_name = "Fluxer-py/fluxer.py"
+edit_uri = "edit/rework/docs/"
 
-# repo_url = "https://github.com/user/repo"
-# repo_name = "user/repo"
-# edit_uri = "edit/main/docs/"
+not_in_nav = """
+/base-index.md
+/markdown.md
+/guide/cache-benchmarks.md
+"""
 
 nav = [
-  # { "Get started" = "index.md" },
-  # { "Markdown in 5min" = "markdown.md" },
-  { "Hello!" = "index.md" },
-  { "READ THIS FIRST" = "docs-disclaimer.md" },
-  { "Bot or Client?" = "bot-vs-client.md" },
-  { "Your first bot" = "quick-start.md" },
-  { "More info" = "readme.md" },
-  { "Caching" = "caching.md" },
-  { "Events" = "events.md" },
-  { "Threads" = "threads.md" },
-  { "Logging" = "logging.md" },
+  { "Home" = "index.md" },
+  { "Getting started" = [
+    "getting-started/index.md",
+    { "READ THIS FIRST" = "getting-started/disclaimer.md" },
+    { "Installation" = "getting-started/installation.md" },
+    { "Bot or Client?" = "getting-started/bot-vs-client.md" },
+    { "Your first bot" = "getting-started/quick-start.md" },
+    { "Examples" = "getting-started/examples.md" },
+    { "Coming from discord.py" = "getting-started/migrating.md" },
+    { "FAQ" = "getting-started/faq.md" },
+  ] },
+  { "API reference" = [
+    "api/index.md",
+    { "Core" = [
+      { "Clients" = "api/clients.md" },
+      { "Event reference" = "api/events.md" },
+      { "Exceptions" = "api/exceptions.md" },
+      { "Utilities" = "api/utilities.md" },
+      { "Abstract base classes" = "api/abc.md" },
+    ] },
+    { "Models" = [
+      { "Guilds" = "api/guild.md" },
+      { "Channels" = "api/channels.md" },
+      { "Threads and forums" = "api/threads-forums.md" },
+      { "Messages" = "api/messages.md" },
+      { "Users and members" = "api/users-members.md" },
+      { "Roles" = "api/roles.md" },
+      { "Emojis and reactions" = "api/emojis-reactions.md" },
+      { "Stickers" = "api/stickers.md" },
+      { "Webhooks" = "api/webhooks.md" },
+      { "Invites" = "api/invites.md" },
+      { "Audit logs" = "api/audit-logs.md" },
+      { "Voice" = "api/voice.md" },
+      { "Activities and presence" = "api/activities-presence.md" },
+      { "Assets" = "api/assets.md" },
+      { "Search" = "api/search.md" },
+      { "Account and application" = "api/account.md" },
+      { "Raw event payloads" = "api/raw-events.md" },
+    ] },
+    { "Data classes and enums" = [
+      { "Data classes" = "api/data-classes.md" },
+      { "Permissions and flags" = "api/permissions-flags.md" },
+      { "Enumerations" = "api/enums.md" },
+    ] },
+    { "fluxer.ext.commands" = [
+      { "Bot" = "api/ext/commands/bot.md" },
+      { "Context" = "api/ext/commands/context.md" },
+      { "Commands" = "api/ext/commands/commands.md" },
+      { "Cogs" = "api/ext/commands/cogs.md" },
+      { "Checks" = "api/ext/commands/checks.md" },
+      { "Cooldowns" = "api/ext/commands/cooldowns.md" },
+      { "Converters" = "api/ext/commands/converters.md" },
+      { "Help commands" = "api/ext/commands/help.md" },
+      { "Errors" = "api/ext/commands/errors.md" },
+    ] },
+    { "fluxer.ext.tasks" = "api/ext/tasks.md" },
+  ] },
+  { "Guide" = [
+    "guide/index.md",
+    { "Library overview" = "guide/overview.md" },
+    { "Running your bot" = "guide/running.md" },
+    { "Events" = "guide/events.md" },
+    { "Caching" = "guide/caching.md" },
+    { "Messages" = "guide/messages.md" },
+    { "Channels" = "guide/channels.md" },
+    { "Threads and forums" = "guide/threads.md" },
+    { "Guilds and members" = "guide/guilds-members.md" },
+    { "Roles" = "guide/roles.md" },
+    { "Emojis and stickers" = "guide/emojis-stickers.md" },
+    { "Webhooks" = "guide/webhooks.md" },
+    { "Invites and audit logs" = "guide/invites-audit-logs.md" },
+    { "Embeds and files" = "guide/embeds-files.md" },
+    { "Permissions" = "guide/permissions.md" },
+    { "Voice" = "guide/voice.md" },
+    { "Presence" = "guide/presence.md" },
+    { "Utilities" = "guide/utilities.md" },
+    { "Sharding" = "guide/sharding.md" },
+    { "Logging" = "guide/logging.md" },
+  ] },
+  { "Extensions" = [
+    "ext/index.md",
+    { "fluxer.ext.commands" = [
+      "ext/commands/index.md",
+      { "Commands" = "ext/commands/commands.md" },
+      { "Converters" = "ext/commands/converters.md" },
+      { "Checks" = "ext/commands/checks.md" },
+      { "Cogs and extensions" = "ext/commands/cogs.md" },
+      { "Help command" = "ext/commands/help-command.md" },
+      { "Errors" = "ext/commands/errors.md" },
+    ] },
+    { "fluxer.ext.tasks" = "ext/tasks.md" },
+  ] },
+  { "Changelog" = "changelog.md" },
 ]
-
-# extra_css = ["stylesheets/extra.css"]
-# extra_javascript = ["javascripts/extra.js"]
 
 [project.theme]
 # variant = "classic"
@@ -34,8 +116,8 @@ nav = [
 language = "en"
 features = [
   "announce.dismiss",
-  # "content.action.edit",
-  # "content.action.view",
+  "content.action.edit",
+  "content.action.view",
   "content.code.annotate",
   "content.code.copy",
   "content.code.select",
@@ -48,16 +130,15 @@ features = [
   "navigation.indexes",
   "navigation.instant",
   "navigation.instant.prefetch",
-  # "navigation.instant.progress",
+  "navigation.instant.progress",
   "navigation.path",
   # "navigation.prune",
   "navigation.sections",
-  # "navigation.tabs",
-  # "navigation.tabs.sticky",
+  "navigation.tabs",
   "navigation.top",
   "navigation.tracking",
   "search.highlight",
-  # "toc.follow",
+  "toc.follow",
   # "toc.integrate",
 ]
 
@@ -117,7 +198,7 @@ pymdownx.keys = {}
 pymdownx.magiclink = {}
 pymdownx.mark = {}
 pymdownx.smartsymbols = {}
-# pymdownx.snippets.base_path = "includes"
+pymdownx.snippets.auto_append = ["includes/abbreviations.md"]
 pymdownx.superfences.custom_fences = [
   { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
 ]
@@ -127,6 +208,48 @@ pymdownx.tasklist.custom_checkbox = true
 pymdownx.tilde = {}
 
 
-[project.plugins.mkdocstrings]
 [project.plugins.mkdocstrings.handlers.python]
-paths = ["../fluxer"]
+paths = ["."]
+inventories = [
+  "https://docs.python.org/3/objects.inv",
+  "https://docs.aiohttp.org/en/stable/objects.inv",
+]
+
+[project.plugins.mkdocstrings.handlers.python.options]
+docstring_style = "google"
+docstring_section_style = "list"
+docstring_options = { ignore_init_summary = true }
+heading_level = 2
+show_root_heading = true
+show_root_full_path = true
+show_symbol_type_heading = true
+show_symbol_type_toc = true
+separate_signature = true
+show_signature_annotations = true
+signature_crossrefs = true
+line_length = 88
+merge_init_into_class = true
+members_order = "source"
+group_by_category = true
+summary = true
+inherited_members = true
+filters = ["!^_", "!^from_data$"]
+show_if_no_docstring = false
+show_source = false
+show_bases = true
+unwrap_annotated = true
+extensions = ["dataclasses", "docs_ext/hide_private_params.py"]
+
+[project.plugins.redirects.redirect_maps]
+"docs-disclaimer.md" = "getting-started/disclaimer.md"
+"bot-vs-client.md" = "getting-started/bot-vs-client.md"
+"quick-start.md" = "getting-started/quick-start.md"
+"readme.md" = "guide/overview.md"
+"caching.md" = "guide/caching.md"
+"cache-benchmarks.md" = "guide/cache-benchmarks.md"
+"events.md" = "guide/events.md"
+"messages.md" = "guide/messages.md"
+"channels.md" = "guide/channels.md"
+"threads.md" = "guide/threads.md"
+"sharding.md" = "guide/sharding.md"
+"logging.md" = "guide/logging.md"

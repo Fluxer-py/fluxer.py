@@ -1,7 +1,4 @@
-"""Optional LiveKit voice connections and FFmpeg PCM playback.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `VoiceState` model: a user's voice connection state in a guild or call."""
 
 from __future__ import annotations
 
@@ -16,27 +13,42 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class VoiceState:
-    """Represents a user's voice state in a guild.
+    """A user's voice state: which voice channel a connection is in and how.
+
+    Fluxer lets one user hold several voice connections at once, each with its
+    own state identified by `connection_id`. You get these from
+    `Guild.voice_states` and the `on_voice_state_update` event.
 
     Attributes:
-        user_id: Identity of the user used by this operation.
-        guild_id: Guild identity retained from the payload or operation context.
-        channel_id: Channel identity retained from the payload or operation context.
-        connection_id: Connection identity issued by the voice grant, required when leaving.
-        session_id: Identity of the session used by this operation.
-        mute: Whether the guild moderator mute applies to this member.
-        deaf: Whether the guild moderator deafen applies to this member.
-        self_mute: Whether this voice connection starts with the local microphone muted.
-        self_deaf: Whether this voice connection starts locally deafened.
-        self_stream: Self stream used by this operation.
-        self_video: Self video used by this operation.
-        suppress: Suppress used by this operation.
-        request_to_speak_timestamp: Request to speak timestamp used by this operation.
-        member: Member used by this operation.
-        is_mobile: Is mobile used by this operation.
-        viewer_stream_keys: Viewer stream keys used by this operation.
-        e2ee_capable: E2ee capable used by this operation.
-        version: Version used by this operation.
+        user_id: The ID of the user, or `None` when the payload omits it.
+        guild_id: The ID of the guild the voice channel belongs to, or `None`
+            in a DM or group DM call.
+        channel_id: The ID of the voice channel, or `None` when the user left.
+        connection_id: The ID of this voice connection, or `None` when the
+            payload omits it.
+        session_id: The ID of the gateway session that owns the connection,
+            or `None`.
+        mute: Whether a moderator muted the user in the guild.
+        deaf: Whether a moderator deafened the user in the guild.
+        self_mute: Whether the user muted their own microphone.
+        self_deaf: Whether the user deafened themselves.
+        self_stream: Whether the connection is sharing its screen. Always
+            `False` in a guild voice channel when the user lacks the Stream
+            permission.
+        self_video: Whether the user is sending camera video.
+        suppress: Whether the user is suppressed, for example because they
+            lack the Speak permission.
+        request_to_speak_timestamp: Kept for compatibility. Fluxer's voice
+            state has no such field, so this is normally `None`.
+        member: The user's guild member, or `None` in a call or when the
+            payload omits it. Hidden from `repr()`.
+        is_mobile: Whether the user is connected from a mobile app.
+        viewer_stream_keys: The keys of the streams this connection is
+            watching.
+        e2ee_capable: Whether the user's app supports end-to-end encrypted
+            call media.
+        version: The version of this voice state, which only goes up; used to
+            drop out-of-order updates. `None` when the payload omits it.
     """
 
     user_id: int | None
@@ -63,14 +75,14 @@ class VoiceState:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> VoiceState:
-        """Build a VoiceState from its decoded payload.
+        """Build a voice state from a Fluxer voice state object.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The voice state object.
+            http: HTTP client bound to the nested guild member.
 
         Returns:
-            A parsed VoiceState instance.
+            The parsed voice state.
         """
         return cls(
             user_id=int(data["user_id"]) if data.get("user_id") is not None else None,

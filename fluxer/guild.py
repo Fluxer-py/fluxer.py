@@ -1,7 +1,4 @@
-"""Guild helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Re-exports `Guild`, the model for a Fluxer guild (community)."""
 
 from __future__ import annotations
 

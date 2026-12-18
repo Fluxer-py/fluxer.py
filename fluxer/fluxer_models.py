@@ -1,6 +1,8 @@
-"""Typed views of existing Fluxer response payloads and compatibility containers.
+"""Dataclasses for Fluxer response payloads that have no richer model.
 
-This module documents the existing implementation and its supported public surface.
+Covers attachment upload plans, message search results, saved messages, account
+data (relationships, sessions, settings, connections) and guild responses such as
+bans, vanity URLs, discovery and bulk expression results.
 """
 
 from __future__ import annotations
@@ -51,13 +53,13 @@ def _unwrap(data: dict[str, Any], *keys: str) -> dict[str, Any]:
 
 @dataclass(slots=True)
 class AttachmentUploadSpec:
-    """Fluxer attachment upload specification for the presigned upload route.
+    """One file to plan in a presigned attachment upload request.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        filename: Filename presented to the server and recipients.
-        file_size: Exact file length in bytes declared when planning the upload.
-        content_type: Content type used by this operation.
+        id: The client-chosen attachment index the response refers back to.
+        filename: The filename shown to recipients.
+        file_size: The exact file size in bytes.
+        content_type: The MIME type of the file, such as `image/png`.
     """
 
     id: int
@@ -67,13 +69,13 @@ class AttachmentUploadSpec:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> AttachmentUploadSpec:
-        """Build a AttachmentUploadSpec from its decoded payload.
+        """Build an `AttachmentUploadSpec` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The decoded JSON payload.
 
         Returns:
-            A parsed AttachmentUploadSpec instance.
+            The parsed `AttachmentUploadSpec`.
         """
         return cls(
             id=int(data["id"]),
@@ -83,10 +85,10 @@ class AttachmentUploadSpec:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """Return this upload specification in Fluxer's request shape.
+        """Return this specification as a request payload item.
 
         Returns:
-            The serialized representation with supported fields preserved.
+            A dict with `id`, `filename`, `file_size` and `content_type`.
         """
         return {
             "id": self.id,
@@ -98,11 +100,12 @@ class AttachmentUploadSpec:
 
 @dataclass(slots=True)
 class AttachmentUploadPart:
-    """One presigned multipart upload part returned by Fluxer.
+    """One part of a multipart presigned attachment upload.
 
     Attributes:
-        part_number: One-based index of this multipart upload part.
-        upload_url: Signed PUT capability; upload without an account Authorization header.
+        part_number: The one-based index of this part.
+        upload_url: The signed URL to `PUT` this part's bytes to. Send it without an
+            `Authorization` header.
     """
 
     part_number: int
@@ -110,34 +113,41 @@ class AttachmentUploadPart:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> AttachmentUploadPart:
-        """Build a AttachmentUploadPart from its decoded payload.
+        """Build an `AttachmentUploadPart` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The decoded JSON payload.
 
         Returns:
-            A parsed AttachmentUploadPart instance.
+            The parsed `AttachmentUploadPart`.
         """
         return cls(part_number=int(data["part_number"]), upload_url=data["upload_url"])
 
 
 @dataclass(slots=True)
 class AttachmentUpload:
-    """Presigned upload details for one Fluxer message attachment.
+    """Presigned upload details for one message attachment.
+
+    After uploading the bytes, pass `to_attachment_payload()` in the message's
+    `attachments` list so the message claims the upload.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        filename: Filename presented to the server and recipients.
-        upload_filename: Opaque upload key claimed by the message attachment payload.
-        file_size: Exact file length in bytes declared when planning the upload.
-        content_type: Content type used by this operation.
-        upload_mode: Server-selected singlepart or multipart transfer mode.
-        upload_url: Signed PUT capability; upload without an account Authorization header.
-        upload_id: Identity of the upload used by this operation.
-        part_size: Planned byte count per multipart chunk, except the final remainder.
-        parts: Signed part destinations in ascending part-number order.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        is_multipart: Return whether this upload requires multipart completion.
+        id: The attachment index from the matching `AttachmentUploadSpec`.
+        filename: The filename shown to recipients.
+        upload_filename: The opaque upload key the message payload uses to claim the
+            uploaded file.
+        file_size: The declared file size in bytes.
+        content_type: The MIME type of the file.
+        upload_mode: How to upload the bytes: `"singlepart"` or `"multipart"`.
+        upload_url: The signed URL to `PUT` the whole file to, for a singlepart
+            upload. `None` for a multipart upload.
+        upload_id: The multipart upload ID to send when completing the upload.
+            `None` for a singlepart upload.
+        part_size: The size in bytes of every part except the last. `None` for a
+            singlepart upload.
+        parts: The signed part destinations, in ascending part order. Empty for a
+            singlepart upload.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: int
@@ -154,13 +164,13 @@ class AttachmentUpload:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> AttachmentUpload:
-        """Build a AttachmentUpload from its decoded payload.
+        """Build an `AttachmentUpload` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The decoded JSON payload.
 
         Returns:
-            A parsed AttachmentUpload instance.
+            The parsed `AttachmentUpload`.
         """
         return cls(
             id=int(data["id"]),
@@ -180,23 +190,20 @@ class AttachmentUpload:
 
     @property
     def is_multipart(self) -> bool:
-        """Return whether this upload requires multipart completion.
-
-        Returns:
-            Whether the documented condition holds for the current state.
-        """
+        """Whether this upload must be sent in parts and then completed."""
         return self.upload_mode == "multipart"
 
     def to_attachment_payload(
         self, *, description: str | None = None
     ) -> dict[str, Any]:
-        """Return the message `attachments` payload item for this upload.
+        """Return the message `attachments` item that claims this upload.
 
         Args:
-            description: Descriptive text associated with this object.
+            description: The attachment's alt text, or `None` to leave it out.
 
         Returns:
-            The result of this operation.
+            A dict with `id`, `filename`, `upload_filename` and, when given,
+            `description`.
         """
         payload: dict[str, Any] = {
             "id": self.id,
@@ -210,11 +217,11 @@ class AttachmentUpload:
 
 @dataclass(slots=True)
 class AttachmentUploadPlan:
-    """Response from Fluxer's presigned message attachment upload route.
+    """The response to a presigned message attachment upload request.
 
     Attributes:
-        attachments: Attachment metadata; an edit retains only the supplied attachment IDs.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        attachments: The upload details, one per requested file.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     attachments: list[AttachmentUpload] = field(default_factory=list)
@@ -222,13 +229,13 @@ class AttachmentUploadPlan:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> AttachmentUploadPlan:
-        """Build a AttachmentUploadPlan from its decoded payload.
+        """Build an `AttachmentUploadPlan` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The decoded JSON payload.
 
         Returns:
-            A parsed AttachmentUploadPlan instance.
+            The parsed `AttachmentUploadPlan`.
         """
         return cls(
             attachments=[
@@ -240,11 +247,11 @@ class AttachmentUploadPlan:
 
 @dataclass(slots=True)
 class CompletedAttachmentUpload:
-    """Finalized Fluxer multipart attachment upload key.
+    """A finished multipart attachment upload.
 
     Attributes:
-        upload_filename: Opaque upload key claimed by the message attachment payload.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        upload_filename: The upload key to claim in a message `attachments` item.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     upload_filename: str
@@ -252,24 +259,24 @@ class CompletedAttachmentUpload:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> CompletedAttachmentUpload:
-        """Build a CompletedAttachmentUpload from its decoded payload.
+        """Build a `CompletedAttachmentUpload` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The decoded JSON payload.
 
         Returns:
-            A parsed CompletedAttachmentUpload instance.
+            The parsed `CompletedAttachmentUpload`.
         """
         return cls(upload_filename=data["upload_filename"], raw_data=data)
 
 
 @dataclass(slots=True)
 class CompletedAttachmentUploadList:
-    """Response from Fluxer's multipart attachment completion route.
+    """The response to completing multipart attachment uploads.
 
     Attributes:
-        uploads: Successfully completed multipart upload keys.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        uploads: The uploads that were completed.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     uploads: list[CompletedAttachmentUpload] = field(default_factory=list)
@@ -277,13 +284,13 @@ class CompletedAttachmentUploadList:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> CompletedAttachmentUploadList:
-        """Build a CompletedAttachmentUploadList from its decoded payload.
+        """Build a `CompletedAttachmentUploadList` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The decoded JSON payload.
 
         Returns:
-            A parsed CompletedAttachmentUploadList instance.
+            The parsed `CompletedAttachmentUploadList`.
         """
         return cls(
             uploads=[
@@ -296,17 +303,21 @@ class CompletedAttachmentUploadList:
 
 @dataclass(slots=True)
 class SavedMessage:
-    """A private saved-message entry for the authenticated user.
+    """A message the current user saved for later.
+
+    Holds private data of the current user's account.
 
     Attributes:
         id: The ID of the saved entry.
         message_id: The ID of the saved message.
-        channel_id: The channel the message was saved from.
-        guild_id: Guild identity retained from the payload or operation context.
-        status: The saved message status of the entry.
-        saved_at: Legacy timestamp retained only when explicitly supplied.
-        message: The message as the caller can currently see it, or null.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        channel_id: The ID of the channel the message is in.
+        guild_id: The ID of the guild the message is in, or `None` for a DM.
+        status: Whether the message is still available, as reported by Fluxer.
+        saved_at: When the message was saved. Current responses don't include it,
+            so this is usually `None`.
+        message: The message as the current user can see it now, or `None` when it
+            is no longer available.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: int | None = None
@@ -322,14 +333,14 @@ class SavedMessage:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> SavedMessage:
-        """Build a SavedMessage from its decoded payload.
+        """Build a `SavedMessage` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed SavedMessage instance.
+            The parsed `SavedMessage`.
         """
         payload = _unwrap(data, "saved_message", "entry")
         message_data = payload.get("message")
@@ -359,20 +370,21 @@ class SavedMessage:
 
 @dataclass(slots=True)
 class ScheduledMessage:
-    """Compatibility data for scheduled-message payloads.
+    """A container for scheduled-message payloads.
 
-    No scheduled-message workflow is implemented or documented by this package.
+    fluxer.py has no scheduled-message methods; this only holds data you parse
+    yourself.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        channel_id: Channel identity retained from the payload or operation context.
-        scheduled_at: Scheduled at used by this operation.
-        scheduled_local_at: Scheduled local at used by this operation.
-        timezone: Timezone used by this operation.
-        status: Presence status accepted by the Fluxer Gateway.
-        status_reason: Status reason used by this operation.
-        payload: Operation-specific fields in the documented request shape.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        id: The ID of the scheduled message.
+        channel_id: The ID of the target channel.
+        scheduled_at: When the message is due to be sent, as an ISO 8601 string.
+        scheduled_local_at: The scheduled time in the author's local time zone.
+        timezone: The IANA time zone name the local time refers to.
+        status: The scheduling status.
+        status_reason: Why the message has its current status, if given.
+        payload: The message body that will be sent.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: str
@@ -389,14 +401,14 @@ class ScheduledMessage:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> ScheduledMessage:
-        """Build a ScheduledMessage from its decoded payload.
+        """Build a `ScheduledMessage` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed ScheduledMessage instance.
+            The parsed `ScheduledMessage`.
         """
         payload = _unwrap(data, "scheduled_message")
         return cls(
@@ -414,14 +426,17 @@ class ScheduledMessage:
 
 @dataclass(slots=True)
 class Mention:
-    """A recent mention entry for the authenticated user.
+    """A recent mention of the current user.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        message: Message supplying content and channel/guild context.
-        message_id: Message identity supplied by the event or operation context.
-        channel_id: Channel identity retained from the payload or operation context.
-        guild_id: Guild identity retained from the payload or operation context.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        message: The message that mentioned the user, or `None` when the payload
+            didn't include a full message.
+        message_id: The ID of that message.
+        channel_id: The ID of the channel the message is in.
+        guild_id: The ID of the guild the message is in, or `None` for a DM.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     message: Message | None = None
@@ -432,14 +447,14 @@ class Mention:
 
     @classmethod
     def from_data(cls, data: dict[str, Any], http: HTTPClient | None = None) -> Mention:
-        """Build a Mention from its decoded payload.
+        """Build a `Mention` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed Mention instance.
+            The parsed `Mention`.
         """
         payload = _unwrap(data, "mention", "message")
         message = None
@@ -459,18 +474,26 @@ class Mention:
 
 @dataclass(slots=True)
 class Relationship:
-    """A Fluxer account relationship. User-token sensitive.
+    """A friendship, block or pending friend request of the current user.
+
+    Only user tokens can call the relationship routes; bot tokens get 403.
 
     Attributes:
         id: The ID of the related account.
-        user_id: Identity of the user used by this operation.
-        type: The relationship type.
-        nickname: The caller-private nickname for the related account, or null when none is set.
-        since: The time at which the record's current type was established.
+        user_id: The ID of the related account, read from `user_id` or the nested
+            user object.
+        type: The relationship type: `1` friend, `2` blocked, `3` incoming friend
+            request, `4` outgoing friend request.
+        nickname: The private nickname the current user gave this account, or
+            `None`.
+        since: When the relationship reached its current type, as an ISO 8601
+            string.
         user: The related account.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        share_voice_activity: Whether the caller shares voice activity with the related account.
-        friend_shares_voice_activity: Whether the related account shares voice activity with the caller.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        share_voice_activity: Whether the current user shares voice activity with
+            this friend.
+        friend_shares_voice_activity: Whether this friend shares voice activity with
+            the current user. Always `True` for non-friend types.
     """
 
     id: int | None = None
@@ -488,14 +511,14 @@ class Relationship:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> Relationship:
-        """Build a Relationship from its decoded payload.
+        """Build a `Relationship` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed Relationship instance.
+            The parsed `Relationship`.
         """
         payload = _unwrap(data, "relationship")
         user_data = payload.get("user")
@@ -520,30 +543,32 @@ class Relationship:
 
 @dataclass(slots=True)
 class FavoriteMeme:
-    """A Fluxer saved-media favorite meme entry. User-token sensitive.
+    """A meme in the current user's saved media.
+
+    Holds private data of the current user's account.
 
     Attributes:
         id: The ID of the meme.
-        owner_id: Identity of the owning account when supplied by the object.
-        name: The display name of the meme (1-100 characters).
-        tags: The search tags stored on the meme, each 1-30 characters.
-        url: The Fluxer attachment URL of the stored copy.
+        owner_id: The ID of the owning account.
+        name: The display name of the meme, 1 to 100 characters.
+        tags: The search tags, each 1 to 30 characters.
+        url: The CDN URL of the stored copy.
         filename: The filename of the stored copy.
         content_type: The MIME type of the stored copy.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
         user_id: The ID of the owning account.
-        alt_text: The accessibility description of the media, or null when none is set.
-        attachment_id: The ID of the attachment holding the durable Fluxer copy.
-        content_hash: The content hash used for deduplication, or null when it is unavailable.
-        size: The stored size of the copy in bytes.
-        width: The width of the media in pixels, or null when not applicable or unknown.
-        height: The height of the media in pixels, or null when not applicable or unknown.
-        duration: The duration of the media in seconds, or null when not applicable or unknown.
-        is_gifv: Whether the stored media is animated or a video converted from a GIF.
-        gif_slug: The provider-issued slug this meme was sourced from, or null.
-        gif_provider: The name of the GIF provider that issued `gif_slug`, or null.
-        media: The provider format map for a GIF-sourced meme, or null.
-        placeholder: The compact thumbhash placeholder recorded at save time, or null.
+        alt_text: The alt text, or `None` when none is set.
+        attachment_id: The ID of the attachment that stores the copy.
+        content_hash: The content hash used for deduplication, or `None`.
+        size: The stored size in bytes.
+        width: The width in pixels, or `None` when unknown or not applicable.
+        height: The height in pixels, or `None` when unknown or not applicable.
+        duration: The duration in seconds, or `None` when unknown or not applicable.
+        is_gifv: Whether the media is a video converted from a GIF.
+        gif_slug: The GIF provider's slug this meme came from, or `None`.
+        gif_provider: The name of the provider that issued `gif_slug`, or `None`.
+        media: The provider's format map for a GIF-sourced meme, or `None`.
+        placeholder: The thumbhash placeholder recorded when saving, or `None`.
     """
 
     id: str
@@ -573,14 +598,14 @@ class FavoriteMeme:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> FavoriteMeme:
-        """Build a FavoriteMeme from its decoded payload.
+        """Build a `FavoriteMeme` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed FavoriteMeme instance.
+            The parsed `FavoriteMeme`.
         """
         payload = _unwrap(data, "meme", "favorite_meme")
         return cls(
@@ -614,17 +639,20 @@ class FavoriteMeme:
 
 @dataclass(slots=True)
 class SearchResult:
-    """A Fluxer message search result page.
+    """One page of message search results.
+
+    Returned by the message search methods once the search index is ready; see
+    `SearchIndexing` for the other case.
 
     Attributes:
-        messages: Message hits in server result order.
-        channels: Channel objects providing context for the returned hits.
-        total: Total used by this operation.
-        hits_per_page: Maximum search hits requested in one result page.
-        page: Page number passed to the search operation.
-        cursor: Opaque response metadata; the API uses page for pagination.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        next_cursor: Compatibility alias for cursor.
+        messages: The matching messages, in the order Fluxer returned them.
+        channels: The channels the matching messages are in.
+        total: The total number of matches across all pages.
+        hits_per_page: The page size used for this search.
+        page: The page number of this result, starting at 1.
+        cursor: The `cursor` value from the response, if any. Fluxer paginates by
+            `page`, not by this value.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     messages: list[Message] = field(default_factory=list)
@@ -637,12 +665,9 @@ class SearchResult:
 
     @property
     def next_cursor(self) -> list[str] | None:
-        """Compatibility alias for cursor.
+        """The response's `cursor` value; an alias of `cursor`.
 
-        Fluxer does not accept this cursor for pagination; use `page` instead.
-
-        Returns:
-            The result of this operation.
+        Fluxer doesn't accept this for pagination. Request the next `page` instead.
         """
         return self.cursor
 
@@ -650,14 +675,14 @@ class SearchResult:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> SearchResult:
-        """Build a SearchResult from its decoded payload.
+        """Build a `SearchResult` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed SearchResult instance.
+            The parsed `SearchResult`.
         """
         # Circular import: fluxer.models imports this module (via models.channel).
         from .models import Channel, Message  # noqa: PLC0415
@@ -695,11 +720,13 @@ class SearchResult:
 
 @dataclass(slots=True)
 class SearchIndexing:
-    """Indicates that Fluxer is preparing one or more message search indexes.
+    """A search response saying Fluxer is still building the search index.
+
+    Retry the search later.
 
     Attributes:
-        indexing: Indexing used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        indexing: Always `True`.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     indexing: Literal[True] = True
@@ -707,13 +734,13 @@ class SearchIndexing:
 
     @classmethod
     def from_data(cls, data: dict[str, Any]) -> SearchIndexing:
-        """Build a SearchIndexing from its decoded payload.
+        """Build a `SearchIndexing` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+            data: The decoded JSON payload.
 
         Returns:
-            A parsed SearchIndexing instance.
+            The parsed `SearchIndexing`.
         """
         return cls(raw_data=data)
 
@@ -724,14 +751,15 @@ SearchResponse: TypeAlias = SearchResult | SearchIndexing
 def parse_search_response(
     data: dict[str, Any], http: HTTPClient | None = None
 ) -> SearchResponse:
-    """Parse either successful body returned by message search.
+    """Parse a message search response into the matching result type.
 
     Args:
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-        http: Transport to bind for subsequent operations; None creates an unbound model.
+        data: The decoded search response.
+        http: The HTTP client bound to the returned messages and channels, if any.
 
     Returns:
-        The result of this operation.
+        A `SearchIndexing` when the body has `"indexing": true`, otherwise a
+        `SearchResult`.
     """
     if data.get("indexing") is True:
         return SearchIndexing.from_data(data)
@@ -740,16 +768,20 @@ def parse_search_response(
 
 @dataclass(slots=True)
 class ReadState:
-    """A Fluxer read-state entry for a channel.
+    """The current user's read state for one channel.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        channel_id: Channel identity retained from the payload or operation context.
-        mention_count: The number of mentions stored for the channel (0-2,147,483,647).
-        last_message_id: The highest message ID the account has read through, or null when the entry stores no watermark.
-        last_pin_timestamp: The time of the last acknowledged pin, or null when pins have never been acknowledged.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        id: The ID of the channel the read state belongs to.
-        version: The read state version as a canonical decimal unsigned 64-bit string.
+        channel_id: The ID of the channel.
+        mention_count: The number of unread mentions in the channel.
+        last_message_id: The ID of the last message read, or `None` when nothing is
+            recorded.
+        last_pin_timestamp: When pins were last acknowledged, as an ISO 8601 string,
+            or `None` if never.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        id: The ID of the channel; same as `channel_id`.
+        version: The read-state version as a decimal string, used to order updates.
     """
 
     channel_id: int | None = None
@@ -765,14 +797,14 @@ class ReadState:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> ReadState:
-        """Build a ReadState from its decoded payload.
+        """Build a `ReadState` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed ReadState instance.
+            The parsed `ReadState`.
         """
         payload = _unwrap(data, "read_state")
         return cls(
@@ -788,17 +820,19 @@ class ReadState:
 
 @dataclass(slots=True)
 class FavoriteGif:
-    """A resolved Fluxer favorite GIF/media proxy entry.
+    """A GIF from the current user's favorites, resolved through the media proxy.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        url: Source URL of the GIF.
-        proxy_url: Media Proxy URL for the preview format.
-        media: Formats keyed by GIF media format name.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        width: Width of the preview format in pixels.
-        height: Height of the preview format in pixels.
-        content_type: Media type of the media addressed by `proxy_url`.
-        placeholder: Compact thumbhash placeholder.
+        url: The source URL of the GIF.
+        proxy_url: The media proxy URL of the preview format.
+        media: The available formats, keyed by format name.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        width: The width of the preview format in pixels.
+        height: The height of the preview format in pixels.
+        content_type: The MIME type of the media at `proxy_url`.
+        placeholder: The thumbhash placeholder.
     """
 
     url: str | None = None
@@ -815,14 +849,14 @@ class FavoriteGif:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> FavoriteGif:
-        """Build a FavoriteGif from its decoded payload.
+        """Build a `FavoriteGif` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed FavoriteGif instance.
+            The parsed `FavoriteGif`.
         """
         payload = _unwrap(data, "gif", "entry")
         return cls(
@@ -839,20 +873,21 @@ class FavoriteGif:
 
 @dataclass(slots=True)
 class GiftCode:
-    """A Fluxer premium gift code or gift-code metadata entry.
+    """A premium gift code.
 
-    User-token sensitive when retrieved from the current user's gift inventory.
+    Holds private data of the current user's account.
 
     Attributes:
-        code: The code presented to Redeem gift.
-        duration_type: The gift duration unit that `duration_quantity` is measured in.
-        duration_quantity: The number of `duration_type` units the gift grants.
-        redeemed: Whether the code has already been redeemed.
-        created_at: Created at used by this operation.
-        redeemed_at: Redeemed at used by this operation.
-        created_by: The account that created the gift.
-        redeemed_by: Redeemed by used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        code: The gift code to redeem.
+        duration_type: The unit `duration_quantity` is counted in.
+        duration_quantity: How many `duration_type` units the gift grants.
+        redeemed: Whether the code has been redeemed. Inferred from `redeemed_at`
+            when the payload doesn't say.
+        created_at: When the code was created, as an ISO 8601 string.
+        redeemed_at: When the code was redeemed, or `None` if it hasn't been.
+        created_by: The user who created the code.
+        redeemed_by: The user who redeemed the code, or `None`.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     code: str
@@ -869,14 +904,14 @@ class GiftCode:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> GiftCode:
-        """Build a GiftCode from its decoded payload.
+        """Build a `GiftCode` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed GiftCode instance.
+            The parsed `GiftCode`.
         """
         payload = _unwrap(data, "gift", "gift_code")
         # Circular import: fluxer.models imports this module (via models.channel).
@@ -905,20 +940,20 @@ class GiftCode:
 
 @dataclass(slots=True)
 class PackSummary:
-    """Compatibility container for pack-like metadata.
+    """A container for expression-pack metadata.
 
-    The checked-in platform contract provides no corresponding pack workflow.
+    fluxer.py has no pack methods; this only holds data you parse yourself.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        name: Name to assign or resolve in this operation.
-        description: Descriptive text associated with this object.
-        type: Type used by this operation.
-        creator_id: Identity of the creator used by this operation.
-        created_at: Created at used by this operation.
-        updated_at: Updated at used by this operation.
-        installed_at: Installed at used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        id: The ID of the pack.
+        name: The name of the pack. Empty when the payload has none.
+        description: The pack description, or `None`.
+        type: The pack type, such as emoji or sticker.
+        creator_id: The ID of the user who created the pack.
+        created_at: When the pack was created, as an ISO 8601 string.
+        updated_at: When the pack was last updated, as an ISO 8601 string.
+        installed_at: When the current user installed the pack, or `None`.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: int
@@ -935,14 +970,14 @@ class PackSummary:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> PackSummary:
-        """Build a PackSummary from its decoded payload.
+        """Build a `PackSummary` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed PackSummary instance.
+            The parsed `PackSummary`.
         """
         payload = _unwrap(data, "pack")
         return cls(
@@ -960,16 +995,16 @@ class PackSummary:
 
 @dataclass(slots=True)
 class PackDashboardSection:
-    """Compatibility container for one section of pack-like metadata.
+    """One section (emoji or sticker) of a pack dashboard.
 
-    The package implements no pack dashboard workflow.
+    fluxer.py has no pack methods; this only holds data you parse yourself.
 
     Attributes:
-        installed_limit: Installed limit used by this operation.
-        created_limit: Created limit used by this operation.
-        installed: Installed used by this operation.
-        created: Created used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        installed_limit: How many packs of this kind can be installed.
+        created_limit: How many packs of this kind can be created.
+        installed: The installed packs.
+        created: The packs the user created.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     installed_limit: int | None = None
@@ -982,14 +1017,14 @@ class PackDashboardSection:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> PackDashboardSection:
-        """Build a PackDashboardSection from its decoded payload.
+        """Build a `PackDashboardSection` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed PackDashboardSection instance.
+            The parsed `PackDashboardSection`.
         """
         payload = _unwrap(data, "section")
         return cls(
@@ -1011,14 +1046,14 @@ class PackDashboardSection:
 
 @dataclass(slots=True)
 class PackDashboard:
-    """Compatibility container for pack-like dashboard metadata.
+    """A container for pack dashboard metadata.
 
-    The package implements no pack dashboard workflow.
+    fluxer.py has no pack methods; this only holds data you parse yourself.
 
     Attributes:
-        emoji: Emoji used by this operation.
-        sticker: Sticker used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        emoji: The emoji pack section.
+        sticker: The sticker pack section.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     emoji: PackDashboardSection
@@ -1029,14 +1064,14 @@ class PackDashboard:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> PackDashboard:
-        """Build a PackDashboard from its decoded payload.
+        """Build a `PackDashboard` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed PackDashboard instance.
+            The parsed `PackDashboard`.
         """
         payload = _unwrap(data, "dashboard", "packs")
         return cls(
@@ -1048,19 +1083,21 @@ class PackDashboard:
 
 @dataclass(slots=True)
 class EntranceSound:
-    """A Fluxer entrance sound library entry. User-token sensitive.
+    """A clip in the current user's entrance sound library.
+
+    Holds private data of the current user's account.
 
     Attributes:
         id: The ID of the sound.
-        name: The display label shown for the clip (1-32 characters).
-        hash: The content digest of the stored audio, 16 hexadecimal characters.
-        extension: The stored extension, one of `mp3`, `ogg`, `m4a`, and `wav`, chosen by the detected container.
-        content_type: The MIME type the clip is stored and served with, derived from `extension`.
-        duration_ms: The measured duration in milliseconds (0-5200).
-        size_bytes: The decoded size in bytes (0-1048576).
-        url: The absolute CDN URL the clip is fetched from.
-        created_at: The time the clip was uploaded.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        name: The display label, 1 to 32 characters.
+        hash: The 16-character hex digest of the stored audio.
+        extension: The stored file extension: `mp3`, `ogg`, `m4a` or `wav`.
+        content_type: The MIME type the clip is served with.
+        duration_ms: The duration in milliseconds, at most 5200.
+        size_bytes: The size in bytes, at most 1048576.
+        url: The CDN URL of the clip.
+        created_at: When the clip was uploaded, as an ISO 8601 string.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: int
@@ -1078,14 +1115,14 @@ class EntranceSound:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> EntranceSound:
-        """Build a EntranceSound from its decoded payload.
+        """Build an `EntranceSound` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed EntranceSound instance.
+            The parsed `EntranceSound`.
         """
         payload = _unwrap(data, "sound", "entrance_sound")
         return cls(
@@ -1104,12 +1141,12 @@ class EntranceSound:
 
 @dataclass(slots=True)
 class EntranceSoundSelection:
-    """A selected entrance sound for one Fluxer scope.
+    """The entrance sound chosen for one scope.
 
     Attributes:
-        scope_id: Entrance sound scope the selection applies to.
-        sound_id: The clip assigned to that scope.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        scope_id: The scope the selection applies to.
+        sound_id: The ID of the chosen sound.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     scope_id: str
@@ -1120,14 +1157,14 @@ class EntranceSoundSelection:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> EntranceSoundSelection:
-        """Build a EntranceSoundSelection from its decoded payload.
+        """Build an `EntranceSoundSelection` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed EntranceSoundSelection instance.
+            The parsed `EntranceSoundSelection`.
         """
         payload = _unwrap(data, "selection")
         return cls(
@@ -1139,12 +1176,15 @@ class EntranceSoundSelection:
 
 @dataclass(slots=True)
 class EntranceSoundLibrary:
-    """Fluxer's current-user entrance sound library and active selections.
+    """The current user's entrance sounds and the scopes they are selected for.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        sounds: Owned entrance sound clips available for selection.
-        selections: Scope-to-sound assignments; unset scopes are absent.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        sounds: The clips the user owns.
+        selections: The sound chosen for each scope. Scopes with no choice are left
+            out.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     sounds: list[EntranceSound] = field(default_factory=list)
@@ -1155,14 +1195,14 @@ class EntranceSoundLibrary:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> EntranceSoundLibrary:
-        """Build a EntranceSoundLibrary from its decoded payload.
+        """Build an `EntranceSoundLibrary` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed EntranceSoundLibrary instance.
+            The parsed `EntranceSoundLibrary`.
         """
         payload = _unwrap(data, "library", "entrance_sounds")
         return cls(
@@ -1182,11 +1222,13 @@ class EntranceSoundLibrary:
 
 @dataclass(slots=True)
 class Theme:
-    """A Fluxer custom theme create response. User-token sensitive.
+    """The response to creating a custom theme.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        id: The ID of the created theme.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: str
@@ -1194,14 +1236,14 @@ class Theme:
 
     @classmethod
     def from_data(cls, data: dict[str, Any], http: HTTPClient | None = None) -> Theme:
-        """Build a Theme from its decoded payload.
+        """Build a `Theme` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed Theme instance.
+            The parsed `Theme`.
         """
         payload = _unwrap(data, "theme")
         return cls(id=str(payload["id"]), raw_data=data)
@@ -1209,15 +1251,15 @@ class Theme:
 
 @dataclass(slots=True)
 class BanEntry:
-    """A Fluxer guild ban entry.
+    """A ban in a guild.
 
     Attributes:
-        user: The banned account.
-        reason: The stored ban reason, or null when none was recorded.
-        moderator_id: The account that issued or most recently replaced the ban.
-        banned_at: Time the ban was issued or most recently replaced.
-        expires_at: Time a temporary ban stops applying, or null for a permanent ban.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        user: The banned user.
+        reason: The ban reason, or `None` when none was given.
+        moderator_id: The ID of the moderator who issued or last replaced the ban.
+        banned_at: When the ban was issued or last replaced, as an ISO 8601 string.
+        expires_at: When a temporary ban ends, or `None` for a permanent ban.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     user: User
@@ -1231,14 +1273,14 @@ class BanEntry:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> BanEntry:
-        """Build a BanEntry from its decoded payload.
+        """Build a `BanEntry` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed BanEntry instance.
+            The parsed `BanEntry`.
         """
         payload = _unwrap(data, "ban")
         # Circular import: fluxer.models imports this module (via models.channel).
@@ -1256,22 +1298,22 @@ class BanEntry:
 
 @dataclass(slots=True)
 class DiscoveryGuild:
-    """A guild entry returned by Fluxer's discovery directory.
+    """A guild listed in Fluxer's discovery directory.
 
     Attributes:
         id: The ID of the guild.
-        name: The name of the guild at index time.
-        description: The description supplied on the application, or null.
-        member_count: The current member count of the guild.
-        online_count: The current online member count of the guild.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        icon: The icon hash of the guild, or null when it stores none.
-        banner: The banner hash of the guild, or null when it stores none.
-        category_type: The discovery category the listing is filed under.
-        primary_language: The supported primary language code of the listing, or null.
-        custom_tags: The normalised custom tags of the listing.
-        features: The guild features the guild has.
-        verification_level: The effective verification level of the guild.
+        name: The guild name when it was indexed.
+        description: The listing description, or `None`.
+        member_count: The guild's member count.
+        online_count: The number of online members.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        icon: The guild icon hash, or `None`.
+        banner: The guild banner hash, or `None`.
+        category_type: The discovery category of the listing.
+        primary_language: The listing's primary language code, or `None`.
+        custom_tags: The listing's custom tags.
+        features: The guild's feature flags.
+        verification_level: The guild's verification level.
     """
 
     id: int | None = None
@@ -1293,14 +1335,14 @@ class DiscoveryGuild:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> DiscoveryGuild:
-        """Build a DiscoveryGuild from its decoded payload.
+        """Build a `DiscoveryGuild` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed DiscoveryGuild instance.
+            The parsed `DiscoveryGuild`.
         """
         payload = _unwrap(data, "guild", "discovery_guild")
         return cls(
@@ -1322,12 +1364,12 @@ class DiscoveryGuild:
 
 @dataclass(slots=True)
 class VanityUrl:
-    """A Fluxer guild vanity URL response.
+    """A guild's vanity invite.
 
     Attributes:
-        code: Stable server error code or invite identifier for this operation.
-        uses: Uses used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        code: The vanity invite code, or `None` when the guild has none.
+        uses: How many times the vanity invite has been used.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     code: str | None = None
@@ -1338,14 +1380,14 @@ class VanityUrl:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> VanityUrl:
-        """Build a VanityUrl from its decoded payload.
+        """Build a `VanityUrl` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed VanityUrl instance.
+            The parsed `VanityUrl`.
         """
         payload = _unwrap(data, "vanity_url", "vanity")
         return cls(
@@ -1360,12 +1402,12 @@ _BulkResult = TypeVar("_BulkResult", bound="BulkOperationResult")
 
 @dataclass(slots=True)
 class BulkOperationResult:
-    """A generic Fluxer bulk-operation response wrapper.
+    """The result of a bulk create request.
 
     Attributes:
-        items: Successfully created expression payloads from the success array.
-        failed: Failed used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        items: The raw payloads of the items that were created.
+        failed: The raw entries for the items that failed.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     items: list[Any] = field(default_factory=list)
@@ -1376,14 +1418,14 @@ class BulkOperationResult:
     def from_data(
         cls: type[_BulkResult], data: dict[str, Any], http: HTTPClient | None = None
     ) -> _BulkResult:
-        """Build a BulkOperationResult from its decoded payload.
+        """Build a `BulkOperationResult` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed BulkOperationResult instance.
+            The parsed `BulkOperationResult`.
         """
         return cls(
             items=list(data.get("success", [])),
@@ -1394,23 +1436,23 @@ class BulkOperationResult:
 
 @dataclass(slots=True)
 class DiscoveryApplication:
-    """A Fluxer guild discovery application response.
+    """A guild's application to be listed in discovery.
 
     Attributes:
         guild_id: The ID of the guild.
-        status: The application status of the listing.
-        category_id: Identity of the category used by this operation.
-        category_type: The discovery category the listing is filed under.
-        description: The description shown on the listing.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        guild_nsfw_level: The NSFW level of the guild.
-        primary_language: The supported primary language code of the listing, or null.
-        custom_tags: The normalised custom tags of the listing.
-        applied_at: The time at which the application was submitted.
-        reviewed_at: The time at which the application was approved or rejected, or null.
-        review_reason: The reason recorded with the approval or rejection, or null.
-        removed_at: The time at which an approved listing was removed, or null.
-        removal_reason: The reason recorded with the removal, or null.
+        status: The application status.
+        category_id: The discovery category; the same value as `category_type`.
+        category_type: The discovery category of the listing.
+        description: The listing description.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        guild_nsfw_level: The guild's NSFW level.
+        primary_language: The listing's primary language code, or `None`.
+        custom_tags: The listing's custom tags, at most 10.
+        applied_at: When the application was submitted, as an ISO 8601 string.
+        reviewed_at: When it was approved or rejected, or `None`.
+        review_reason: The reason given with the review, or `None`.
+        removed_at: When an approved listing was removed, or `None`.
+        removal_reason: The reason given for the removal, or `None`.
     """
 
     guild_id: int | None = None
@@ -1433,14 +1475,14 @@ class DiscoveryApplication:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> DiscoveryApplication:
-        """Build a DiscoveryApplication from its decoded payload.
+        """Build a `DiscoveryApplication` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed DiscoveryApplication instance.
+            The parsed `DiscoveryApplication`.
         """
         payload = _unwrap(data, "application", "discovery_application")
         return cls(
@@ -1463,15 +1505,16 @@ class DiscoveryApplication:
 
 @dataclass(slots=True)
 class DiscoveryStatus:
-    """A Fluxer guild discovery status response.
+    """A guild's discovery eligibility and current application.
 
     Attributes:
-        guild_id: Guild identity retained from the payload or operation context.
-        status: Presence status accepted by the Fluxer Gateway.
-        eligible: Whether the guild meets the requirement to apply.
-        application: The current application of the guild, or null when it has never applied or has withdrawn.
-        min_member_count: The number of members the instance requires.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        guild_id: The ID of the guild, when the payload includes it.
+        status: The discovery status, when the payload includes it.
+        eligible: Whether the guild meets the requirements to apply.
+        application: The current application, or `None` when the guild has never
+            applied or has withdrawn.
+        min_member_count: The member count the instance requires for discovery.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     guild_id: int | None = None
@@ -1485,14 +1528,14 @@ class DiscoveryStatus:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> DiscoveryStatus:
-        """Build a DiscoveryStatus from its decoded payload.
+        """Build a `DiscoveryStatus` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed DiscoveryStatus instance.
+            The parsed `DiscoveryStatus`.
         """
         payload = _unwrap(data, "discovery", "status")
         app_data = payload.get("application") or payload.get("discovery_application")
@@ -1510,12 +1553,12 @@ class DiscoveryStatus:
 
 @dataclass(slots=True)
 class GuildTransferResult:
-    """A Fluxer guild ownership transfer response.
+    """The response to transferring guild ownership.
 
     Attributes:
-        guild_id: Guild identity retained from the payload or operation context.
-        owner_id: Identity of the owning account when supplied by the object.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        guild_id: The ID of the guild.
+        owner_id: The ID of the new owner.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     guild_id: int | None = None
@@ -1526,14 +1569,14 @@ class GuildTransferResult:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> GuildTransferResult:
-        """Build a GuildTransferResult from its decoded payload.
+        """Build a `GuildTransferResult` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed GuildTransferResult instance.
+            The parsed `GuildTransferResult`.
         """
         payload = _unwrap(data, "guild")
         return cls(
@@ -1544,36 +1587,36 @@ class GuildTransferResult:
 
 
 class BulkEmojiResult(BulkOperationResult):
-    """A bulk guild emoji creation response.
+    """The result of bulk-creating guild emojis.
 
     Attributes:
-        items: Successfully created expression payloads from the success array.
-        failed: Failed used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        items: The raw payloads of the emojis that were created.
+        failed: The raw entries for the emojis that failed.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
 
 class BulkStickerResult(BulkOperationResult):
-    """A bulk guild sticker creation response.
+    """The result of bulk-creating guild stickers.
 
     Attributes:
-        items: Successfully created expression payloads from the success array.
-        failed: Failed used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        items: The raw payloads of the stickers that were created.
+        failed: The raw entries for the stickers that failed.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
 
 @dataclass(slots=True)
 class Team:
-    """Compatibility container for team-like metadata.
+    """A container for team metadata on an application.
 
-    No team resource workflow is implemented or claimed by this package.
+    fluxer.py has no team methods; this only holds data from a payload.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        name: Name to assign or resolve in this operation.
-        owner_user_id: Identity of the owner user used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        id: The ID of the team.
+        name: The team name.
+        owner_user_id: The ID of the team owner.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: int | None = None
@@ -1583,14 +1626,14 @@ class Team:
 
     @classmethod
     def from_data(cls, data: dict[str, Any], http: HTTPClient | None = None) -> Team:
-        """Build a Team from its decoded payload.
+        """Build a `Team` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed Team instance.
+            The parsed `Team`.
         """
         return cls(
             id=_maybe_int(data.get("id")),
@@ -1604,23 +1647,21 @@ class Team:
 class AppInfo:
     """A Fluxer OAuth2 application.
 
-    This represents Fluxer application metadata where the
-    OpenAPI exposes matching OAuth application fields.
-
     Attributes:
-        id: Identity of the object used by this operation.
-        name: Name to assign or resolve in this operation.
-        redirect_uris: Redirect uris used by this operation.
-        bot_public: Bot public used by this operation.
-        bot_require_code_grant: Whether adding this application requires an authorization-code grant.
-        client_secret: Client secret used by this operation.
-        bot: Client owning this command, cog, or context.
-        team: Team used by this operation.
-        description: Descriptive text associated with this object.
-        icon: Replacement guild icon; omission preserves it and None clears it.
-        verify_key: Verify key used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        owner: Return the application owner when the response supplies that user.
+        id: The ID of the application.
+        name: The application name.
+        redirect_uris: The registered OAuth2 redirect URIs.
+        bot_public: Whether anyone can add the bot, not only the owner.
+        bot_require_code_grant: Whether adding the bot requires the full OAuth2
+            code grant.
+        client_secret: The OAuth2 client secret, when the response includes it.
+            Not shown in `repr()`; keep it secret.
+        bot: The application's bot user, or `None`.
+        team: The team that owns the application, or `None`.
+        description: The application description, or `None`.
+        icon: The application icon hash, or `None`.
+        verify_key: The application's public verification key, or `None`.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: int
@@ -1639,14 +1680,14 @@ class AppInfo:
 
     @classmethod
     def from_data(cls, data: dict[str, Any], http: HTTPClient | None = None) -> AppInfo:
-        """Build a AppInfo from its decoded payload.
+        """Build an `AppInfo` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed AppInfo instance.
+            The parsed `AppInfo`.
         """
         payload = _unwrap(data, "application", "app")
         # Circular import: fluxer.models imports this module (via models.channel).
@@ -1679,30 +1720,30 @@ class AppInfo:
 
     @property
     def owner(self) -> User | None:
-        """Return the application owner when the response supplies that user.
-
-        Returns:
-            The result of this operation.
-        """
+        """The user who owns the application, or `None` if the response omits it."""
         return self._owner
 
 
 @dataclass(slots=True)
 class AuthSession:
-    """A Fluxer auth session. User-token sensitive.
+    """A login session on the current user's account.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        id_hash: The base64url SHA-256 digest of the session token.
-        masked_ip: The semi-redacted IP address recorded for the session.
-        client_info: The parsed client metadata recorded when the session was created.
-        approx_last_used_at: The approximate time of the last request that used this session.
-        current: Whether this session supplied the credential for the current request.
-        ip: Ip used by this operation.
-        user_agent: User agent used by this operation.
-        created_at: Created at used by this operation.
-        last_used_at: Last used at used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        id: The session identifier; same as `id_hash`.
+        id_hash: The base64url SHA-256 hash of the session token.
+        masked_ip: The partly redacted IP address of the session.
+        client_info: The client metadata recorded when the session was created.
+        approx_last_used_at: Roughly when the session was last used, as an ISO 8601
+            string.
+        current: Whether this is the session making the request.
+        ip: The partly redacted IP address; same as `masked_ip`.
+        user_agent: The user agent, when the payload includes it.
+        created_at: When the session was created, when the payload includes it.
+        last_used_at: Roughly when the session was last used; same as
+            `approx_last_used_at`.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: str | None = None
@@ -1721,14 +1762,14 @@ class AuthSession:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> AuthSession:
-        """Build a AuthSession from its decoded payload.
+        """Build an `AuthSession` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed AuthSession instance.
+            The parsed `AuthSession`.
         """
         payload = _unwrap(data, "session", "auth_session")
         return cls(
@@ -1748,18 +1789,18 @@ class AuthSession:
 
 @dataclass(slots=True)
 class MFAState:
-    """Authenticator availability from a sudo-mode-required error response.
+    """Which verification methods an account can use for sudo mode.
 
-    The top-level has_mfa flag is independent from the nested methods mapping.
-    Direct method-availability mappings are also accepted; has_mfa remains None
-    when the payload does not supply it.
+    Parsed from a sudo-mode-required error body. `has_mfa` comes from the top level
+    of the body and is separate from the per-method flags; it stays `None` when the
+    body doesn't include it.
 
     Attributes:
-        totp: Whether TOTP proof is available.
-        webauthn: Whether WebAuthn proof is available.
-        backup_codes: Whether the account holds at least one unconsumed backup code.
-        has_mfa: Whether the account has an enrolled authenticator.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        totp: Whether an authenticator app code can be used.
+        webauthn: Whether a WebAuthn security key or passkey can be used.
+        backup_codes: Whether the account has an unused backup code.
+        has_mfa: Whether the account has any authenticator enrolled.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     totp: bool | None = None
@@ -1772,14 +1813,14 @@ class MFAState:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> MFAState:
-        """Build a MFAState from its decoded payload.
+        """Build a `MFAState` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed MFAState instance.
+            The parsed `MFAState`.
         """
         payload = _unwrap(data, "mfa", "state")
         methods = payload.get("methods", payload)
@@ -1794,15 +1835,17 @@ class MFAState:
 
 @dataclass(slots=True)
 class WebAuthnCredential:
-    """A Fluxer WebAuthn credential summary. User-token sensitive.
+    """A WebAuthn credential (security key or passkey) on the current user's account.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        id: Base64url credential ID.
-        name: User-assigned credential name (1-100 characters).
-        created_at: The time Register WebAuthn credential stored the credential.
-        last_used_at: Most recent successful authentication.
-        rp_id: The domain the passkey was created for.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        id: The base64url credential ID.
+        name: The user-assigned name, 1 to 100 characters.
+        created_at: When the credential was registered, as an ISO 8601 string.
+        last_used_at: When it was last used to sign in, or `None`.
+        rp_id: The domain the credential was created for.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     id: str | None = None
@@ -1816,14 +1859,14 @@ class WebAuthnCredential:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> WebAuthnCredential:
-        """Build a WebAuthnCredential from its decoded payload.
+        """Build a `WebAuthnCredential` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed WebAuthnCredential instance.
+            The parsed `WebAuthnCredential`.
         """
         payload = _unwrap(data, "credential", "webauthn_credential")
         return cls(
@@ -1838,47 +1881,57 @@ class WebAuthnCredential:
 
 @dataclass(slots=True)
 class UserSettings:
-    """Fluxer current-user settings. User-token sensitive.
+    """The current user's client settings.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        theme: Theme used by this operation.
-        status: Presence status accepted by the Fluxer Gateway.
-        locale: Locale used by this operation.
-        status_resets_at: The time at which the scheduled status reset applies, or null.
-        status_resets_to: Presence status applied by the scheduled reset, or null.
-        restricted_guilds: The guilds where member direct messages are restricted.
-        bot_restricted_guilds: The guilds where bot direct messages are restricted.
-        default_guilds_restricted: Whether newly joined guilds restrict member direct messages.
-        bot_default_guilds_restricted: Whether newly joined guilds restrict bot direct messages.
-        inline_attachment_media: Whether attachment media is rendered inline.
-        inline_embed_media: Whether embed media is rendered inline.
-        gif_auto_play: Whether GIF media plays automatically.
-        render_embeds: Whether message embeds are rendered.
-        render_reactions: Whether message reactions are rendered.
-        animate_emoji: Whether custom emoji animate.
-        animate_stickers: Sticker animation setting.
-        render_spoilers: Spoiler rendering setting.
+        theme: The client theme.
+        status: The presence status, such as `online` or `idle`.
+        locale: The user's locale, such as `en-US`.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        status_resets_at: When the scheduled status reset happens, or `None`.
+        status_resets_to: The status the scheduled reset applies, or `None`.
+        restricted_guilds: The IDs of guilds where DMs from members are blocked.
+        bot_restricted_guilds: The IDs of guilds where DMs from bots are blocked.
+        default_guilds_restricted: Whether newly joined guilds block DMs from
+            members.
+        bot_default_guilds_restricted: Whether newly joined guilds block DMs from
+            bots.
+        inline_attachment_media: Whether attachment media is shown inline.
+        inline_embed_media: Whether embed media is shown inline.
+        gif_auto_play: Whether GIFs play automatically.
+        render_embeds: Whether message embeds are shown.
+        render_reactions: Whether message reactions are shown.
+        animate_emoji: Whether custom emojis animate.
+        animate_stickers: The sticker animation setting.
+        render_spoilers: The spoiler display setting.
         message_display_compact: Whether messages use compact display.
-        friend_source_flags: Friend source flags.
-        incoming_call_flags: Incoming call flags.
-        group_dm_add_permission_flags: Group DM add permission flags.
-        guild_folders: The user-owned guild sidebar layout.
-        custom_status: The current custom status, or null when none is set.
-        afk_timeout: The idle time in seconds before the account is presented as away.
-        time_format: Time format setting.
-        developer_mode: Whether developer mode is enabled.
-        trusted_domains: The external link domains the account trusts.
-        default_hide_muted_channels: Whether newly joined guilds hide muted channels.
-        sensitive_content_friend_dm_filter: Sensitive media filter for friend direct messages.
-        sensitive_content_non_friend_dm_filter: Sensitive media filter for non-friend direct messages.
-        sensitive_content_guild_filter: Guild sensitive media filter.
-        suppress_unprivileged_self_mentions: Whether direct and reply mentions from unprivileged users are suppressed.
-        suppress_unprivileged_self_mentions_bypass_user_ids: The users exempt from mention suppression.
-        staff_dm_access_user_ids: The users granted staff direct message access.
-        synced_preferences: The base64-encoded synced preferences message.
-        profile_privacy: Profile privacy level.
-        default_share_voice_activity: Whether a newly accepted friend relationship starts with voice activity sharing on.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        friend_source_flags: Flags for who may send friend requests.
+        incoming_call_flags: Flags for who may call the user.
+        group_dm_add_permission_flags: Flags for who may add the user to group DMs.
+        guild_folders: The guild sidebar layout.
+        custom_status: The custom status, or `None` when none is set.
+        afk_timeout: Idle seconds before the user is shown as away.
+        time_format: The time format setting.
+        developer_mode: Whether developer mode is on.
+        trusted_domains: The link domains the user trusts.
+        default_hide_muted_channels: Whether newly joined guilds hide muted
+            channels.
+        sensitive_content_friend_dm_filter: The sensitive media filter for DMs from
+            friends.
+        sensitive_content_non_friend_dm_filter: The sensitive media filter for DMs
+            from non-friends.
+        sensitive_content_guild_filter: The sensitive media filter for guilds.
+        suppress_unprivileged_self_mentions: Whether direct and reply mentions from
+            unprivileged users are suppressed.
+        suppress_unprivileged_self_mentions_bypass_user_ids: The IDs of users exempt
+            from that suppression.
+        staff_dm_access_user_ids: The IDs of users granted staff DM access.
+        synced_preferences: The base64-encoded synced preferences blob.
+        profile_privacy: The profile privacy level.
+        default_share_voice_activity: Whether new friendships start with voice
+            activity sharing on.
     """
 
     theme: str | None = None
@@ -1927,14 +1980,14 @@ class UserSettings:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> UserSettings:
-        """Build a UserSettings from its decoded payload.
+        """Build an `UserSettings` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed UserSettings instance.
+            The parsed `UserSettings`.
         """
         payload = _unwrap(data, "settings", "user_settings")
         return cls(
@@ -2000,16 +2053,18 @@ class UserSettings:
 
 @dataclass(slots=True)
 class UserConnection:
-    """A Fluxer linked user connection. User-token sensitive.
+    """An external account linked to the current user.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        id: The ID of the connection, unique within its connection type.
-        type: Connection type.
+        id: The ID of the connection, unique within its type.
+        type: The connection type, such as a domain or Bluesky.
         name: The domain or Bluesky handle shown for the connection.
-        verified: Whether the most recent proof succeeded.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        visibility_flags: Connection visibility flags.
-        sort_order: The display order within the account's connection list (0-2147483647).
+        verified: Whether the latest ownership check passed.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        visibility_flags: Flags controlling who can see the connection.
+        sort_order: The position in the user's connection list.
     """
 
     id: str | None = None
@@ -2025,14 +2080,14 @@ class UserConnection:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> UserConnection:
-        """Build a UserConnection from its decoded payload.
+        """Build an `UserConnection` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed UserConnection instance.
+            The parsed `UserConnection`.
         """
         payload = _unwrap(data, "connection")
         return cls(
@@ -2048,17 +2103,16 @@ class UserConnection:
 
 @dataclass(slots=True)
 class AuthorizedIP:
-    """Compatibility view of caller-supplied IP authorization metadata.
+    """A container for authorized-IP metadata.
 
-    The current platform documentation defines no complete response matching
-    these convenience fields. Missing values stay None and raw_data preserves
-    the original payload; this class does not imply an implemented HTTP workflow.
+    Fluxer documents no response with these fields and fluxer.py has no method that
+    returns this. Missing values stay `None`.
 
     Attributes:
-        ip: Ip used by this operation.
-        location: Location used by this operation.
-        authorized_at: Authorized at used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        ip: The IP address.
+        location: The approximate location of the IP address.
+        authorized_at: When the IP address was authorized.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     ip: str | None = None
@@ -2070,14 +2124,14 @@ class AuthorizedIP:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> AuthorizedIP:
-        """Build a AuthorizedIP from its decoded payload.
+        """Build an `AuthorizedIP` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed AuthorizedIP instance.
+            The parsed `AuthorizedIP`.
         """
         payload = _unwrap(data, "ip", "authorized_ip")
         return cls(
@@ -2090,23 +2144,26 @@ class AuthorizedIP:
 
 @dataclass(slots=True)
 class DataHarvest:
-    """A Fluxer data export/harvest response. User-token sensitive.
+    """A data export (harvest) of the current user's account.
+
+    Holds private data of the current user's account.
 
     Attributes:
-        id: Identity of the object used by this operation.
-        status: The derived harvest status.
-        download_url: The temporary archive download URL (1-2048 characters).
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        harvest_id: The ID of the harvest.
-        created_at: When the harvest was requested.
-        started_at: When the current processing attempt began, or null while the harvest is pending.
-        completed_at: When the archive was written, or null when it has not been.
-        failed_at: When the latest attempt recorded a failure, or null when it has not.
-        file_size: The archive size in bytes as a decimal string, or null before the archive was written.
-        progress_percent: Progress from 0 through 100.
-        progress_step: The harvest progress step for the current stage.
-        error_message: The latest attempt's failure description, or null when it has not failed.
-        download_url_expires_at: When the archive's download deadline elapses, or null before completion.
+        id: The harvest ID as a string, or `None`.
+        status: The harvest status.
+        download_url: The temporary archive download URL, or `None` before the
+            archive is ready.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        harvest_id: The harvest ID.
+        created_at: When the export was requested, as an ISO 8601 string.
+        started_at: When the current attempt started, or `None` while pending.
+        completed_at: When the archive was written, or `None`.
+        failed_at: When the latest attempt failed, or `None`.
+        file_size: The archive size in bytes as a decimal string, or `None`.
+        progress_percent: Progress from 0 to 100.
+        progress_step: The current processing step.
+        error_message: Why the latest attempt failed, or `None`.
+        download_url_expires_at: When the download link stops working, or `None`.
         expires_at: Seven days after this response was produced.
     """
 
@@ -2131,14 +2188,14 @@ class DataHarvest:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> DataHarvest:
-        """Build a DataHarvest from its decoded payload.
+        """Build a `DataHarvest` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed DataHarvest instance.
+            The parsed `DataHarvest`.
         """
         payload = _unwrap(data, "harvest", "data_harvest", "export")
         return cls(
@@ -2164,15 +2221,15 @@ class DataHarvest:
 
 @dataclass(slots=True)
 class CallEligibility:
-    """A Fluxer call eligibility response.
+    """Whether the current user can start or ring a call in a private channel.
 
     Attributes:
-        channel_id: Channel identity retained from the payload or operation context.
-        can_call: Can call used by this operation.
-        ringable: Whether the authenticated user can initiate an audible ring in this channel.
-        active: Active used by this operation.
-        silent: Whether a newly started call notifies the other recipient without audible ringing.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        channel_id: The ID of the channel, when the payload includes it.
+        can_call: Whether a call can be started, when the payload includes it.
+        ringable: Whether the current user can ring the other recipients.
+        active: Whether a call is already active, when the payload includes it.
+        silent: Whether a new call notifies the recipient without ringing.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     channel_id: int | None = None
@@ -2186,14 +2243,14 @@ class CallEligibility:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> CallEligibility:
-        """Build a CallEligibility from its decoded payload.
+        """Build a `CallEligibility` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed CallEligibility instance.
+            The parsed `CallEligibility`.
         """
         payload = _unwrap(data, "eligibility", "call")
         return cls(
@@ -2210,15 +2267,15 @@ class CallEligibility:
 
 @dataclass(slots=True)
 class RTCRegion:
-    """A Fluxer RTC region entry.
+    """A voice (RTC) region.
 
     Attributes:
-        id: The ID of the RTC region.
-        name: The name shown for the region in a client.
-        optimal: Optimal used by this operation.
-        deprecated: Deprecated used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        emoji: The emoji the operator configured for the region.
+        id: The ID of the region.
+        name: The display name of the region.
+        optimal: Whether this is the closest region, when the payload includes it.
+        deprecated: Whether the region is deprecated, when the payload includes it.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        emoji: The emoji shown for the region.
     """
 
     id: str | None = None
@@ -2233,14 +2290,14 @@ class RTCRegion:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> RTCRegion:
-        """Build a RTCRegion from its decoded payload.
+        """Build a `RTCRegion` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed RTCRegion instance.
+            The parsed `RTCRegion`.
         """
         payload = _unwrap(data, "region", "rtc_region")
         return cls(
@@ -2255,21 +2312,19 @@ class RTCRegion:
 
 @dataclass(slots=True)
 class CallState:
-    """Private-channel call snapshot from Call Create or Call Update.
-
-    The legacy active field has no documented wire equivalent and remains None
-    unless explicitly supplied by a compatibility payload.
+    """A private-channel call, from a Call Create or Call Update event.
 
     Attributes:
-        channel_id: Channel identity retained from the payload or operation context.
-        region: Region used by this operation.
-        active: Active used by this operation.
-        message_id: ID of the call message.
-        ringing: Recipients currently being rung.
-        voice_states: Participant voice states as received; internal routing fields are opaque.
-        recipients: All channel recipients, present only for a pulled snapshot.
-        created_at: Call creation time in Unix milliseconds, when supplied.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        channel_id: The ID of the channel the call is in.
+        region: The voice region of the call.
+        active: Not sent by Fluxer; `None` unless the payload includes it.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        message_id: The ID of the call message.
+        ringing: The IDs of the recipients being rung.
+        voice_states: The participants' raw voice states.
+        recipients: The IDs of all channel recipients, or `None` when the payload
+            doesn't include them.
+        created_at: When the call started, in Unix milliseconds, or `None`.
     """
 
     channel_id: int | None = None
@@ -2287,14 +2342,14 @@ class CallState:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> CallState:
-        """Build a CallState from its decoded payload.
+        """Build a `CallState` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed CallState instance.
+            The parsed `CallState`.
         """
         payload = _unwrap(data, "call", "state")
         return cls(
@@ -2314,17 +2369,16 @@ class CallState:
 
 @dataclass(slots=True)
 class VoiceDebugSession:
-    """Compatibility view of caller-supplied voice debug metadata.
+    """A container for voice debug metadata.
 
-    The current platform documentation defines no complete response matching
-    these convenience fields. Missing values stay None and raw_data preserves
-    the original payload; this class does not imply an implemented HTTP workflow.
+    Fluxer documents no response with these fields and fluxer.py has no method that
+    returns this. Missing values stay `None`.
 
     Attributes:
-        channel_id: Channel identity retained from the payload or operation context.
-        enabled: Whether command invocation is currently permitted.
-        session_id: Identity of the session used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
+        channel_id: The ID of the voice channel.
+        enabled: Whether debugging is on.
+        session_id: The ID of the debug session.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
     """
 
     channel_id: int | None = None
@@ -2336,14 +2390,14 @@ class VoiceDebugSession:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> VoiceDebugSession:
-        """Build a VoiceDebugSession from its decoded payload.
+        """Build a `VoiceDebugSession` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed VoiceDebugSession instance.
+            The parsed `VoiceDebugSession`.
         """
         payload = _unwrap(data, "session", "voice_debug_session")
         return cls(
@@ -2358,17 +2412,20 @@ class VoiceDebugSession:
 
 @dataclass(slots=True)
 class SlowmodeState:
-    """A Fluxer channel slowmode state response.
+    """The current user's slowmode state in a channel.
 
     Attributes:
-        channel_id: Channel identity retained from the payload or operation context.
-        interval: Interval used by this operation.
-        next_allowed_at: Next allowed at used by this operation.
-        raw_data: Original payload retained for privacy-controlled, variant-specific, or unmodeled fields; excluded from repr.
-        rate_limit_per_user: The configured slowmode interval in seconds, or `0` when slowmode is disabled.
-        retry_after_ms: The remaining delay in milliseconds before the user can send.
-        next_send_allowed_at: The next permitted send time, or null when no delay applies.
-        can_bypass: Whether the user bypasses slowmode through BYPASS_SLOWMODE.
+        channel_id: The ID of the channel, when the payload includes it.
+        interval: The slowmode interval in seconds; same as `rate_limit_per_user`.
+        next_allowed_at: When the user can send next; same as
+            `next_send_allowed_at`.
+        raw_data: The raw payload this object was built from. Not shown in `repr()`.
+        rate_limit_per_user: The slowmode interval in seconds, or `0` when slowmode
+            is off.
+        retry_after_ms: Milliseconds until the user can send again, or `0`.
+        next_send_allowed_at: When the user can send next, or `None` when they can
+            send now.
+        can_bypass: Whether the user has the permission to bypass slowmode.
     """
 
     channel_id: int | None = None
@@ -2385,14 +2442,14 @@ class SlowmodeState:
     def from_data(
         cls, data: dict[str, Any], http: HTTPClient | None = None
     ) -> SlowmodeState:
-        """Build a SlowmodeState from its decoded payload.
+        """Build a `SlowmodeState` from a decoded API payload.
 
         Args:
-            data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
-            http: Transport to bind for subsequent operations; None creates an unbound model.
+            data: The decoded JSON payload.
+            http: The HTTP client bound to nested models, if any.
 
         Returns:
-            A parsed SlowmodeState instance.
+            The parsed `SlowmodeState`.
         """
         payload = _unwrap(data, "slowmode", "state")
         return cls(

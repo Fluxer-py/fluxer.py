@@ -1,7 +1,4 @@
-"""Object helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""The `Object` class, a stand-in for any Fluxer model when only its ID is known."""
 
 from __future__ import annotations
 
@@ -11,20 +8,25 @@ from .utils import snowflake_to_datetime
 
 
 class Object:
-    """Lightweight object carrying only a Fluxer snowflake ID.
+    """A bare snowflake ID that can stand in for a real model.
+
+    Use it where an API takes a model but only reads its ID, such as when the
+    real object isn't cached. Two `Object`s compare equal when their IDs match.
 
     Attributes:
-        id: Id.
-        created_at: Return the UTC creation time encoded in this object's snowflake.
+        id: The snowflake ID this object represents.
     """
 
     id: int
 
     def __init__(self, id: int | str) -> None:
-        """Initialize the object with the supplied configuration.
+        """Create an object for a snowflake ID.
 
         Args:
-            id: Identity of the object used by this operation.
+            id: The snowflake ID, as an `int` or a numeric string.
+
+        Raises:
+            TypeError: `id` can't be converted to an integer.
         """
         try:
             self.id = int(id)
@@ -33,38 +35,26 @@ class Object:
 
     @property
     def created_at(self) -> datetime:
-        """Return the UTC creation time encoded in this object's snowflake.
+        """When the snowflake was created, in UTC.
 
-        Returns:
-            The result of this operation.
+        Decoded from the ID, so it needs no API call.
         """
         return snowflake_to_datetime(self.id)
 
     def __repr__(self) -> str:
-        """Return a diagnostic representation of this object.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return a representation showing the ID."""
         return f"<Object id={self.id}>"
 
     def __eq__(self, other: object) -> bool:
-        """Compare this object with another value using its identity semantics.
+        """Return whether `other` is an `Object` with the same ID.
 
         Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether the documented condition holds for the current state.
+            other: The value to compare with.
         """
         return isinstance(other, Object) and other.id == self.id
 
     def __hash__(self) -> int:
-        """Return the hash used for identity-based collection lookup.
-
-        Returns:
-            The result of this operation.
-        """
+        """Return a hash derived from the ID."""
         return self.id >> 22
 
 

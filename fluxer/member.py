@@ -1,7 +1,4 @@
-"""Member helpers and public types for fluxer.py.
-
-This module documents the existing implementation and its supported public surface.
-"""
+"""Re-exports `GuildMember`, its `Member` alias and `VoiceState`."""
 
 from __future__ import annotations
 

@@ -1,6 +1,8 @@
-"""Custom-status input and legacy rich-activity compatibility containers.
+"""Activity classes for presence updates.
 
-This module documents the existing implementation and its supported public surface.
+Fluxer presence only carries a custom status, so `CustomActivity` is the only class
+you can publish. The others are equivalent names, kept so ported code still
+imports; passing them to `change_presence()` raises `ValueError`.
 """
 
 from __future__ import annotations
@@ -11,23 +13,25 @@ from typing import Any
 
 @dataclass(slots=True)
 class BaseActivity:
-    """Legacy activity metadata for compatibility with existing callers.
+    """Base class of every activity type.
 
-    Only custom-status input can be published through Fluxer presence.
+    Only `CustomActivity` can be published through Fluxer presence.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
-        type: Type used by this operation.
+        name: The activity's text, such as the custom status text, or `None`.
+        type: The activity type number: ``0`` playing, ``1`` streaming, ``4``
+            custom status.
     """
 
     name: str | None = None
     type: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize this object's supported fields to a dictionary.
+        """Convert the activity to a dict.
 
         Returns:
-            The serialized representation with supported fields preserved.
+            A dict with ``name`` and ``type``, plus any subclass fields (such as
+            ``url``) that are not `None`.
         """
         payload: dict[str, Any] = {"name": self.name, "type": self.type}
         for key, value in self._extra_payload().items():
@@ -40,48 +44,47 @@ class BaseActivity:
 
 
 class Activity(BaseActivity):
-    """Compatibility activity metadata; rich activity publishing is unsupported.
+    """A generic activity, kept for compatibility.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        type: Type used by this operation.
+    Fluxer can't publish rich activities, so this can't be passed to
+    `change_presence()`. Use `CustomActivity` or a plain string instead.
     """
 
     pass
 
 
 class Game(BaseActivity):
-    """Compatibility game activity metadata; Gateway presence rejects this rich activity.
+    """A "playing" activity, kept for compatibility.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        type: Type used by this operation.
+    Fluxer can't publish it; `change_presence()` raises `ValueError` if you pass
+    one. Use `CustomActivity` or a plain string instead.
     """
 
     def __init__(self, name: str) -> None:
-        """Initialize the game with the supplied configuration.
+        """Create a playing activity.
 
         Args:
-            name: Name to assign or resolve in this operation.
+            name: The name of the game.
         """
         super().__init__(name=name, type=0)
 
 
 class Streaming(BaseActivity):
-    """Compatibility streaming metadata; Gateway presence rejects this rich activity.
+    """A streaming activity, kept for compatibility.
+
+    Fluxer can't publish it; `change_presence()` raises `ValueError` if you pass
+    one. Use `CustomActivity` or a plain string instead.
 
     Attributes:
-        name: Name to assign or resolve in this operation.
-        type: Type used by this operation.
-        url: Absolute destination or resource URL.
+        url: The stream's URL.
     """
 
     def __init__(self, *, name: str, url: str) -> None:
-        """Initialize the streaming with the supplied configuration.
+        """Create a streaming activity.
 
         Args:
-            name: Name to assign or resolve in this operation.
-            url: Absolute destination or resource URL.
+            name: The stream's name.
+            url: The stream's URL.
         """
         super().__init__(name=name, type=1)
         self.url: str = url
@@ -91,35 +94,34 @@ class Streaming(BaseActivity):
 
 
 class CustomActivity(BaseActivity):
-    """Custom-status text accepted by the Fluxer presence helpers.
+    """A custom status, the one activity Fluxer presence supports.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        type: Type used by this operation.
+    `name` holds the status text. Pass one to `Client.change_presence(activity=...)`
+    to set your custom status (a plain string works too). `GuildMember.activity`
+    returns one built from the member's custom status, with `type` set to ``4``.
     """
 
     pass
 
 
 class Spotify(BaseActivity):
-    """Compatibility Spotify metadata; Gateway presence rejects this rich activity.
+    """A listening activity, kept for compatibility.
 
-    Attributes:
-        name: Name to assign or resolve in this operation.
-        type: Type used by this operation.
+    Fluxer has no such activity and can't publish it; `change_presence()` raises
+    `ValueError` if you pass one.
     """
 
     pass
 
 
 def create_activity(data: dict[str, Any] | None) -> BaseActivity | None:
-    """Parse legacy activity metadata into a compatibility container.
+    """Build an `Activity` from a dict with ``name`` and ``type`` keys.
 
     Args:
-        data: Decoded payload to parse; omitted fields retain the parser's documented defaults.
+        data: The activity dict, or `None`. A missing ``type`` defaults to ``0``.
 
     Returns:
-        The result of this operation.
+        An `Activity` holding the name and type, or `None` when `data` is `None`.
     """
     if data is None:
         return None

@@ -1,7 +1,7 @@
-"""Asset helpers and public types for fluxer.py.
+"""The `Asset` class: an image served by the Fluxer Media Proxy.
 
-An :class:`Asset` is an image served by the Fluxer Media Proxy, such as an
-avatar, a guild icon, a banner, an emoji, or a sticker.
+Avatars, guild icons, banners, splashes, emojis and stickers are all exposed as
+`Asset` objects.
 """
 
 from __future__ import annotations
@@ -67,17 +67,16 @@ class Asset:
     """An image served by the Fluxer Media Proxy.
 
     Models expose assets as properties, for example ``user.avatar``,
-    ``member.display_avatar``, ``guild.icon``, or ``emoji.asset``. Use
-    :attr:`url` for the address, the ``with_*`` methods for a resized or
-    re-encoded variant, and :meth:`read`, :meth:`save`, or :meth:`to_file` to
-    download it.
+    ``member.display_avatar``, ``guild.icon``, or ``emoji.asset``; don't create
+    them yourself. Use `url` for the address, the ``with_*`` methods for a resized
+    or re-encoded variant, and `read()`, `save()` or `to_file()` to download it.
+    Assets are immutable: the ``with_*`` methods return a new `Asset`.
+
+    `str(asset)` gives its URL. Two assets are equal when they point at the same
+    URL.
 
     Default avatars come from the instance's static CDN, which applies no
     transformation, so the ``with_*`` methods return them unchanged.
-
-    Attributes:
-        url: Absolute URL of the asset, including any size or format options.
-        key: The image hash, or the emoji or sticker ID.
     """
 
     _http: Any
@@ -160,32 +159,26 @@ class Asset:
 
     @property
     def url(self) -> str:
-        """Absolute URL of the asset, including any size or format options.
+        """The absolute URL of the asset, including any size or format options.
 
-        Returns:
-            The asset URL.
-
-        Raises:
-            RuntimeError: The owning model is not bound to an initialized client.
+        Reading it raises `RuntimeError` when the model the asset came from isn't
+        bound to an initialised client, since the Media Proxy host comes from the
+        client's configuration.
         """
         base = asset_url(self._http, self._service, f"{self._path}.{self._ext}")
         return f"{base}?{urlencode(self._query)}" if self._query else base
 
     @property
     def key(self) -> str:
-        """The image hash, or the emoji or sticker ID.
-
-        Returns:
-            The identifying key of the image.
-        """
+        """The image hash, or the emoji or sticker ID as a string."""
         return self._key
 
     def is_animated(self) -> bool:
         """Return whether the asset is animated.
 
         Returns:
-            True for an animated avatar, icon, or banner (``a_`` hash) or an
-            animated emoji or sticker.
+            `True` for an animated avatar, icon or banner (its hash starts with
+            ``a_``) or an animated emoji or sticker.
         """
         return self._animated
 
@@ -218,7 +211,8 @@ class Asset:
         """Return a variant in another output format.
 
         Args:
-            format: One of ``png``, ``jpg``, ``jpeg``, ``webp``, ``gif``, ``apng``, or ``avif``.
+            format: One of ``png``, ``jpg``, ``jpeg``, ``webp``, ``gif``, ``apng``
+                or ``avif``. Case-insensitive.
 
         Returns:
             A new asset, or this asset when it cannot be transformed.
@@ -237,7 +231,8 @@ class Asset:
         """Return a variant in a static format, leaving animated assets unchanged.
 
         Args:
-            format: One of ``png``, ``jpg``, ``jpeg``, ``webp``, or ``avif``.
+            format: One of ``png``, ``jpg``, ``jpeg``, ``webp`` or ``avif``.
+                Case-insensitive.
 
         Returns:
             A new asset for a static image, or this asset when it is animated
@@ -262,10 +257,13 @@ class Asset:
     ) -> Asset:
         """Return a variant with several options changed at once.
 
+        Options left as `None` are not changed.
+
         Args:
-            size: Requested edge length in pixels.
-            format: Output format for every asset.
-            static_format: Output format applied only when the asset is not animated.
+            size: Requested edge length in pixels, as in `with_size()`.
+            format: Output format, as in `with_format()`.
+            static_format: Output format used only when the asset isn't animated,
+                as in `with_static_format()`.
 
         Returns:
             A new asset with the requested options.
@@ -318,7 +316,7 @@ class Asset:
         spoiler: bool = False,
         description: str | None = None,
     ) -> File:
-        """Download the asset as a :class:`File` ready to attach to a message.
+        """Download the asset as a `File` ready to attach to a message.
 
         Args:
             filename: Attachment filename; defaults to the asset's file name.
@@ -337,48 +335,33 @@ class Asset:
         )
 
     def __eq__(self, other: object) -> bool:
-        """Compare two assets by the image and options they address.
+        """Return whether both assets point at the same image with the same options.
 
         Args:
-            other: Other operand used for comparison.
-
-        Returns:
-            Whether both assets address the same URL.
+            other: The object to compare with.
         """
         if not isinstance(other, Asset):
             return NotImplemented
         return self._identity() == other._identity()
 
     def __hash__(self) -> int:
-        """Hash by the image and options the asset addresses.
-
-        Returns:
-            The identity hash.
-        """
+        """Hash by the image and options the asset points at."""
         return hash(self._identity())
 
     def _identity(self) -> tuple[Any, ...]:
         return (self._service, self._path, self._ext, self._query)
 
     def __repr__(self) -> str:
-        """Return a developer-facing representation.
-
-        Returns:
-            The asset kind and key.
-        """
+        """Return a debug representation showing the path and animation."""
         return f"<Asset path={self._path}.{self._ext!s} animated={self._animated}>"
 
     def __str__(self) -> str:
-        """Return the asset URL.
-
-        Returns:
-            The asset URL.
-        """
+        """Return the asset's URL."""
         return self.url
 
 
 class _AssetBacked:
-    """Download helpers for models whose image is a single :class:`Asset`."""
+    """Download helpers for models whose image is a single `Asset`."""
 
     __slots__ = ()
 
@@ -422,7 +405,7 @@ class _AssetBacked:
         spoiler: bool = False,
         description: str | None = None,
     ) -> File:
-        """Download the image as a :class:`File` ready to attach to a message.
+        """Download the image as a `File` ready to attach to a message.
 
         Args:
             filename: Attachment filename; defaults to the image's file name.
@@ -460,77 +443,45 @@ class _GuildImages:
 
     @property
     def icon(self) -> Asset | None:
-        """The guild icon, or None when the guild has none.
-
-        Returns:
-            The icon asset, when set.
-        """
+        """The guild's icon, or `None` when it has none."""
         return self._guild_image("icons", self.icon_hash)
 
     @property
     def banner(self) -> Asset | None:
-        """The guild banner, or None when the guild has none.
-
-        Returns:
-            The banner asset, when set.
-        """
+        """The guild's banner, or `None` when it has none."""
         return self._guild_image("banners", self.banner_hash)
 
     @property
     def splash(self) -> Asset | None:
-        """The invite splash image, or None when the guild has none.
-
-        Returns:
-            The splash asset, when set.
-        """
+        """The guild's invite splash image, or `None` when it has none."""
         return self._guild_image("splashes", self.splash_hash)
 
     @property
     def embed_splash(self) -> Asset | None:
-        """The embedded invite splash image, or None when the guild has none.
-
-        Returns:
-            The embed splash asset, when set.
-        """
+        """The guild's embed splash image, or `None` when it has none."""
         return self._guild_image("embed-splashes", self.embed_splash_hash)
 
     @property
     def icon_url(self) -> str | None:
-        """URL of :attr:`icon`, or None.
-
-        Returns:
-            The icon URL, when set.
-        """
+        """The URL of `icon`, or `None` when it has none."""
         asset = self.icon
         return asset.url if asset else None
 
     @property
     def banner_url(self) -> str | None:
-        """URL of :attr:`banner`, or None.
-
-        Returns:
-            The banner URL, when set.
-        """
+        """The URL of `banner`, or `None` when it has none."""
         asset = self.banner
         return asset.url if asset else None
 
     @property
     def splash_url(self) -> str | None:
-        """URL of :attr:`splash`, or None.
-
-        Returns:
-            The splash URL, when set.
-        """
+        """The URL of `splash`, or `None` when it has none."""
         asset = self.splash
         return asset.url if asset else None
 
     @property
     def embed_splash_url(self) -> str | None:
-        """URL of :attr:`embed_splash`, or None.
-
-        Returns:
-            The embed splash URL, when set.
-        """
+        """The URL of `embed_splash`, or `None` when it has none."""
         asset = self.embed_splash
         return asset.url if asset else None
 

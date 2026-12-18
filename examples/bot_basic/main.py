@@ -63,9 +63,8 @@ async def load_extensions() -> None:
 async def main() -> None:
     """Load extensions and start the bot."""
     await load_extensions()
-    # For security reasons, you SHOULDN'T just write your token here directly, but you can (and for example purposes we will just do that).
-    # !! Consider using environment variables. !!
-    await bot.start("token")
+    # Read the token from the FLUXER_TOKEN environment variable, so it never ends up in your code or in git.
+    await bot.start(os.environ["FLUXER_TOKEN"])
 
 
 if __name__ == "__main__":
