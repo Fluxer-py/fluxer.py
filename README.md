@@ -245,4 +245,4 @@ Errors include:
 
 Full documentation is available at:
 
-https://deepwiki.com/akarealemil/fluxer.py/1-overview
+https://py.fluxer.how/
